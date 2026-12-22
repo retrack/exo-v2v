@@ -1,6 +1,6 @@
 # Prerequisites
 
-> **Experimental.** exo-v2v 0.6.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2). Try it on non-critical VMs first; commands and behaviour may change.
+> **Experimental.** exo-v2v 0.7.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2 and de-fra-1). Try it on non-critical VMs first; commands and behaviour may change.
 
 Check these before your first migration. `exo-v2v plan` checks the source VM
 for you and refuses VMs it cannot migrate.
@@ -33,7 +33,7 @@ appliance can serve many migrations.
 | Operating system | Ubuntu 24.04 or Debian 12 or later (any Linux with Python 3.10+ works) |
 | Size | 2 vCPU, 4 GiB RAM, 20 GB disk. Copy throughput is limited by the appliance's CPU; give it 4 vCPU for several migrations in parallel. |
 | SCSI controller | A **VMware Paravirtual (pvscsi)** controller with free slots, used to attach the snapshot disks. Add a second one if you run many migrations at once. |
-| Software | Python 3.10 or later, `ssh`, the [`exo` CLI](https://github.com/exoscale/cli) 1.102 or later, and exo-v2v (`pip install exo_v2v-*.whl`); systemd for [unattended replication](OPERATIONS.md#unattended-timers-and-alerts) |
+| Software | Python 3.10 or later, `ssh`, the [`exo` CLI](https://github.com/exoscale/cli) 1.102 or later (1.104 or later for rehearsals on a VPC, the 0.7 default), and exo-v2v (`pip install exo_v2v-*.whl`); systemd for [unattended replication](OPERATIONS.md#unattended-timers-and-alerts) |
 | Privileges | `sync`, `cutover` and `rollback` read block devices and must run as root (`sudo -E` keeps the environment variables) |
 
 Network access from the appliance:
@@ -58,7 +58,7 @@ default; reach it through an SSH port forward.
 
 | Item | Requirement |
 |---|---|
-| Account | An organization with quota for the instance types you target, Block Storage volumes and one security group per running migration; for a group, one private network per private port group and every member's receiver at once |
+| Account | An organization with quota for the instance types you target, Block Storage volumes and one security group per running migration; for a group, a VPC (or an existing one named in the manifest) and every member's receiver at once; for a rehearsal, one more VPC while it lasts |
 | API key | A key restricted to the Compute service, configured in the `exo` CLI (`exo config`) or in `EXOSCALE_API_KEY` and `EXOSCALE_API_SECRET`. See [IAM role](iam.md) for a ready-made role. |
 | Instance type during migration | Conversion needs at least 8 GiB of RAM and nested virtualization, so the target instance runs as `standard.large` (or larger) until cutover, then is scaled to its final type. Tested in ch-gva-2. |
 | Internet access from the target instance | Not needed with a [receiver template](receiver-templates.md). Without one, the target instance installs packages from Debian or Ubuntu mirrors, and for Windows guests downloads the virtio drivers from `fedorapeople.org`. |
@@ -72,5 +72,5 @@ default; reach it through an SSH port forward.
 | Firmware | BIOS or UEFI. The target instance uses the same boot mode, and Secure Boot and a TPM when the source has them. |
 | Changed Block Tracking | Enabled automatically by exo-v2v, without downtime |
 | VMware Tools | Recommended, running when you run `plan`: it tells exo-v2v which disk holds the system and which disks share a filesystem with it. At cutover it shuts the guest down cleanly; without it, exo-v2v powers the VM off after `--shutdown-timeout`. |
-| Network configuration | For a single migration, DHCP is recommended: a static IP configuration keeps the old address and must be updated for the Exoscale instance's address. In a [group](groups.md), static addresses on private port groups are kept on Exoscale private networks. |
+| Network configuration | DHCP or static. In a single migration the guest's interface becomes the public interface, which takes its address from Exoscale's DHCP: a Linux guest's static configuration is switched to DHCP at its first boot (DNS servers kept); a Windows guest's Exoscale adapter is a new device, which starts on DHCP. In a [group](groups.md), static addresses on private port groups are kept on Exoscale VPC subnets (or private networks). |
 | Snapshots | Existing snapshots are allowed but consolidate them first if you can |

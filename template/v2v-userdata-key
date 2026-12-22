@@ -6,7 +6,13 @@ The receiver template runs no cloud-init (its root filesystem lives in RAM and
 must not touch the disk): this is the one thing it needs from user-data.
 Exoscale serves user-data on the link-local metadata server, or, to instances
 without a public IP (rehearsal copies), on a small read-only NoCloud drive;
-`exo` may have gzip-compressed it (--cloud-init-compress)."""
+`exo` may have gzip-compressed it (--cloud-init-compress).
+
+Booted over iPXE, the user-data is the iPXE script itself: the keys then come on
+the kernel command line, `v2v.authorized_keys=<base64 of the authorized_keys
+lines>` (no spaces to quote), and are used before anything else."""
+import base64
+import binascii
 import glob
 import gzip
 import os
@@ -19,7 +25,32 @@ import time
 import urllib.request
 
 URLS = ["http://169.254.169.254/latest/user-data", "http://169.254.169.254/1.0/user-data"]
+CMDLINE_ARG = "v2v.authorized_keys="
 KEY = re.compile(r"^\s*-\s*['\"]?((?:ssh-|ecdsa-|sk-)[^'\"\s]+\s+[A-Za-z0-9+/=]+(?:\s+[^'\"]*)?)['\"]?\s*$")
+
+
+def cmdline_keys(cmdline=None):
+    """Keys from `v2v.authorized_keys=<base64>` on the kernel command line, or []."""
+    if cmdline is None:
+        try:
+            cmdline = open("/proc/cmdline").read()
+        except OSError:
+            return []
+    out = []
+    for arg in cmdline.split():
+        if not arg.startswith(CMDLINE_ARG):
+            continue
+        b64 = arg[len(CMDLINE_ARG):].strip('"').replace("-", "+").replace("_", "/")
+        try:
+            text = base64.b64decode(b64 + "=" * (-len(b64) % 4), validate=True).decode("utf-8")
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            print(f"v2v-userdata-key: {CMDLINE_ARG}... is not base64, ignored", file=sys.stderr, flush=True)
+            continue
+        out += [ln.strip() for ln in text.splitlines() if re.match(r"^(ssh-|ecdsa-|sk-)\S+\s+[A-Za-z0-9+/=]+", ln.strip())]
+    return out
+
+
+_mount_errors = set()
 
 
 def nocloud():
@@ -38,7 +69,12 @@ def nocloud():
         subprocess.call(["modprobe", "-a", "isofs", "vfat"], stderr=subprocess.DEVNULL)
     for dev in dict.fromkeys(cands):
         with tempfile.TemporaryDirectory() as mnt:
-            if subprocess.call(["mount", "-o", "ro", dev, mnt], stderr=subprocess.DEVNULL) != 0:
+            p = subprocess.run(["mount", "-o", "ro", dev, mnt], capture_output=True, text=True)
+            if p.returncode != 0:
+                if dev not in _mount_errors:            # once per device: the loop retries for minutes
+                    _mount_errors.add(dev)
+                    print(f"v2v-userdata-key: {dev}: mount failed: {(p.stderr or '').strip()[-200:]}",
+                          file=sys.stderr, flush=True)
                 continue
             try:
                 print(f"v2v-userdata-key: NoCloud drive {dev}: {sorted(os.listdir(mnt))}", flush=True)
@@ -85,7 +121,11 @@ def keys(text):
 
 def main():
     user = sys.argv[1] if len(sys.argv) > 1 else "v2v"
-    found = keys(fetch())
+    found = cmdline_keys()
+    if found:
+        print("v2v-userdata-key: keys from the kernel command line", flush=True)
+    else:
+        found = keys(fetch())
     if not found:
         sys.exit("v2v-userdata-key: no ssh_authorized_keys in user-data")
     pw = pwd.getpwnam(user)

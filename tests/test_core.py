@@ -430,7 +430,8 @@ def test_network_map_private_static_gets_public_nic_first():
     assert [n["network"] for n in nets] == ["public", "v2v-shop-app"]
     assert nets[0]["source_mac"] is None and nets[0]["mode"] == "dhcp"
     assert nets[1] == {"network": "v2v-shop-app", "name": "app", "source_mac": "00:50:56:00:00:31", "mode": "static",
-                       "port_group": "pg-app", "ip": "10.20.0.31", "prefix": 24, "origin": "manual", "nogw": True}
+                       "port_group": "pg-app", "ip": "10.20.0.31", "prefix": 24, "origin": "manual", "nogw": True,
+                       "kind": "private-network"}     # NETS has no `exoscale`: a manifest from before 0.7
 
 
 def test_network_map_load_balancer_two_nics():
@@ -581,7 +582,7 @@ def test_rehearsal_layout_relay_address_and_dns_aliases(tmp_path, monkeypatch):
     plan2 = {"group": "shop", "networks": [{"network": "public"},
                                            {"network": "v2v-shop-app", "ip": "10.20.0.253", "name": "app"}]}
     rh = RH.Rehearsal("shop")
-    rh.data = {"settings": {**RH.DEFAULTS, "front_cidr": "100.127.0.0/24"}}
+    rh.data = {"settings": {**RH.DEFAULTS, "front_cidr": "100.127.0.0/24", "network": "private-network"}}
     ex = FakeExo({"v2v-shop-app": {"start_ip": "10.20.0.1", "netmask": "255.255.255.0"}})
     nets = RH.layout(rh, {"db01": FakeSt(plan_), "x": FakeSt(plan2, "shop-x")}, ex)
     assert [n["name"] for n in nets] == ["v2v-shop-rh-front", "v2v-shop-rh-app"]
@@ -603,7 +604,11 @@ def test_rehearsal_settings_and_relay_userdata(tmp_path):
     s = RH.settings_of({"access": ["203.0.113.7/32"], "hosts": {"a.internal": "10.20.0.21"}}, a)
     assert s["access"] == ["203.0.113.7/32", "198.51.100.0/24"] and s["ttl_s"] == 7200
     assert s["hosts"] == {"a.internal": "10.20.0.21", "db.internal": "10.20.0.31"}
-    assert s["ssh_keys"] == ["ssh-ed25519 AAAAuser alice"] and s["front_cidr"] == "100.127.0.0/24"
+    assert s["ssh_keys"] == ["ssh-ed25519 AAAAuser alice"] and s["front_cidr"] == "172.31.255.0/24"
+    assert s["network"] == "vpc"                     # 0.7: rehearsals on a VPC of their own
+    assert RH.settings_of({"network": "private-network"}, a)["front_cidr"] == "100.127.0.0/24"
+    with pytest.raises(SystemExit):                  # VPC subnets take RFC 1918 blocks only
+        RH.settings_of({"front_cidr": "100.127.0.0/24"}, a)
     ud = RH.relay_userdata("ssh-ed25519 AAAAappliance", s["ssh_keys"])
     import yaml
     d = yaml.safe_load(ud)

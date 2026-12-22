@@ -46,7 +46,15 @@ LABEL = "exo-v2v"
 RH_LABEL = "exo-v2v-rehearsal"
 RELAY_TEMPLATE = "Linux Debian 13 (Trixie) 64-bit"
 RELAY_TYPE = "standard.small"
-DEFAULTS = {"access": [], "ssh_keys": [], "front_cidr": "100.127.0.0/24", "hosts": {}, "ttl": "8h"}
+DEFAULTS = {"access": [], "ssh_keys": [], "front_cidr": None, "hosts": {}, "ttl": "8h", "network": "vpc"}
+FRONT_CIDR = {"vpc": "172.31.255.0/24",              # VPC subnets take RFC 1918 blocks only
+              "private-network": "100.127.0.0/24"}   # rehearsals from before 0.7
+RFC1918 = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+
+
+def net_kind(rh):
+    """vpc (0.7 default) or private-network (rehearsals created before 0.7, or chosen)."""
+    return (rh.data.get("settings") or {}).get("network", "private-network")
 
 
 class RehearsalFailure(Exception):
@@ -213,8 +221,9 @@ def layout(rh, sts, ex):
                 short = x["network"][len(f"v2v-{st['plan'].get('group') or ''}-"):] \
                     if st["plan"].get("group") and x["network"].startswith(f"v2v-{st['plan']['group']}-") \
                     else re.sub(r"^v2v-", "", x["network"])
+                cidr = x["cidr"] if x.get("kind") == "vpc" else net_cidr(ex, x["network"])
                 nets.append({"name": f"v2v-{n}-rh-{short}"[:60], "role": "private", "source": x["network"],
-                             "cidr": net_cidr(ex, x["network"])})
+                             "cidr": cidr})
     front = ipaddress.ip_network(s["front_cidr"], strict=False)
     for x in nets[1:]:
         if ipaddress.ip_network(x["cidr"]).overlaps(front):
@@ -225,14 +234,74 @@ def layout(rh, sts, ex):
         net = ipaddress.ip_network(x["cidr"])
         used = {nn["ip"] for st in sts.values() for nn in st["plan"].get("networks", [])
                 if nn.get("ip") and nn["network"] == x["source"]}
-        a = net.broadcast_address - 2                    # the top address belongs to Exoscale's DHCP
-        while str(a) in used and a > net.network_address + 1:
+        vpc = net_kind(rh) == "vpc"
+        # private networks: the top host belongs to Exoscale's DHCP; VPC: .0-.3 and broadcast reserved
+        a = net.broadcast_address - (1 if vpc else 2)
+        while str(a) in used and a > net.network_address + (4 if vpc else 1):
             a -= 1
         x["relay_ip"] = str(a)
         x["prefix"] = net.prefixlen
+        if vpc:
+            x.update(kind="vpc", vpc=f"v2v-{n}-rh")
         x["aliases"] = sorted(d for d in dns if ipaddress.ip_address(d) in net and d not in used
                               and d != x["relay_ip"]) if x["role"] == "private" else []
+        if vpc:     # a VPC keeps .0-.3 (router .1) and broadcast: the relay cannot take those
+            res = [d for d in x["aliases"] if int(ipaddress.ip_address(d)) - int(net.network_address) <= 3
+                   or ipaddress.ip_address(d) == net.broadcast_address]
+            x["aliases"] = [d for d in x["aliases"] if d not in res]
+            if res:
+                x["dns_unanswered"] = res
     return nets
+
+
+def create_networks(rh, ex):
+    """The isolated networks: a VPC of their own (0.7; the isolation is the VPC's boundary, and the
+    members' addresses can repeat there), or managed private networks (rehearsals before 0.7)."""
+    nets = rh.data["networks"]
+    if net_kind(rh) != "vpc":
+        from .plan import privnet_range
+        for x in nets:
+            if not ex.exists("privnet", x["name"]):
+                start, end, mask = privnet_range(x["cidr"])
+                ex.privnet_create(x["name"], start, end, mask, f"exo-v2v rehearsal {rh.name} (isolated)",
+                                  dns_servers=[x["relay_ip"]])
+        return
+    if ex.version() < (1, 104, 0):
+        die("rehearsals on a VPC need the exo CLI 1.104 or later (`instance create --vpc`, for copies "
+            "without a public IP): upgrade it")
+    vpc, front = nets[0]["vpc"], nets[0]
+    if not ex.exists("vpc", vpc):
+        # every copy asks the relay first (its front address); guests with a static resolver keep it,
+        # the relay answers on those addresses too (aliases)
+        ex.vpc_create(vpc, f"exo-v2v rehearsal {rh.name} (isolated)", dns_servers=[front["relay_ip"]])
+    rh.data["vpc"] = vpc
+    have = {x.get("name") for x in ex.vpc(vpc).get("subnets") or []}
+    for x in nets:
+        if x["name"] not in have:
+            ex.subnet_create(vpc, x["name"], str(ipaddress.ip_network(x["cidr"])),
+                             f"exo-v2v rehearsal {rh.name} ({x['role']})")
+    sg = f"v2v-{rh.name}-rh"            # security groups filter VPC traffic: copies and relay talk freely
+    if not ex.exists("sg", sg):
+        ex.sg_create(sg)
+        for x in nets:
+            for proto, port in (("tcp", "1-65535"), ("udp", "1-65535"), ("icmp", "")):
+                ex.sg_rule_add(sg, str(ipaddress.ip_network(x["cidr"])), port, proto,
+                               desc=f"exo-v2v rehearsal {rh.name}")
+    rh.data["sg"] = sg
+    rh.save()
+
+
+def vpc_alias_routes(rh, ex):
+    """A guest's resolver address on a VPC subnet is no instance's address: a subnet route sends it
+    to the relay, which holds it on lo and may answer from it (created with IP forwarding)."""
+    if net_kind(rh) != "vpc":
+        return
+    vpc = rh.data["vpc"]
+    have = {(r.get("destination"), r["subnet"]) for x in rh.data["networks"] for r in ex.routes(vpc, x["name"])}
+    for x in rh.data["networks"]:
+        for a in x["aliases"]:
+            if (f"{a}/32", x["name"]) not in have:
+                ex.route_create(vpc, x["name"], f"{a}/32", x["relay_ip"], f"exo-v2v rehearsal {rh.name} DNS")
 
 
 # ---------------- the relay ----------------
@@ -290,11 +359,20 @@ runcmd:
 
 
 def relay_files(rh, ex):
-    """networkd files (one per rehearsal NIC, by MAC: static addresses, no
-    routes), the DNS sinkhole, PermitOpen."""
-    ids = {ex.privnet(x["name"])["id"]: x for x in rh.data["networks"]}
+    """networkd files (private networks: one per rehearsal NIC, by MAC, static addresses, no routes;
+    VPC: DHCP on every VPC NIC, which leases the relay's fixed addresses, and the resolver aliases
+    on lo), the DNS sinkhole, PermitOpen."""
     files = {}
-    for nic in ex.instance_nics(rh.data["relay"]["name"]):
+    if net_kind(rh) == "vpc":
+        files["/etc/systemd/network/20-v2v-vpc.network"] = (
+            "[Match]\nName=eth* en*\n[Network]\nDHCP=ipv4\nLinkLocalAddressing=no\nIPv6AcceptRA=no\n"
+            "[DHCPv4]\nUseDNS=no\nUseNTP=no\nUseDomains=no\nUseHostname=no\n")
+        aliases = [a for x in rh.data["networks"] for a in x["aliases"]]
+        if aliases:
+            files["/etc/systemd/network/05-v2v-lo.network"] = (
+                "[Match]\nName=lo\n[Network]\n" + "".join(f"Address={a}/32\n" for a in aliases))
+    ids = {} if net_kind(rh) == "vpc" else {ex.privnet(x["name"])["id"]: x for x in rh.data["networks"]}
+    for nic in ([] if net_kind(rh) == "vpc" else ex.instance_nics(rh.data["relay"]["name"])):
         x = ids.get(nic["network"])
         if not x:
             continue
@@ -343,18 +421,26 @@ def create_relay(rh, ex, sender, timeout):
             f.write(relay_userdata(open(rh.key_path + ".pub").read(), s["ssh_keys"]))
             ud = f.name
         try:
-            inst = ex.instance_create(name, RELAY_TEMPLATE, RELAY_TYPE, 10, [sg], ud,
-                                      {LABEL: f"{n}-relay", RH_LABEL: n})
+            vpc = net_kind(rh) == "vpc"
+            inst = ex.instance_create(name, RELAY_TEMPLATE, RELAY_TYPE, 10,
+                                      [sg] + ([rh.data["sg"]] if vpc else []), ud,
+                                      {LABEL: f"{n}-relay", RH_LABEL: n}, ip_forwarding=vpc)
         finally:
             os.unlink(ud)
         rh.data["relay"]["ip"] = inst.get("ip_address")
         rh.save()
     else:
         rh.data["relay"]["ip"] = ex.instance(name).get("ip_address")
-    attached = set(ex.instance(name).get("private_networks") or [])
-    for x in rh.data["networks"]:
-        if x["name"] not in attached:
-            ex.privnet_attach(name, x["name"], x["relay_ip"])
+    if net_kind(rh) == "vpc":
+        attached = {z["network"] for z in ex.instance_nics(name) if z.get("vpc")}
+        for x in rh.data["networks"]:
+            if x["name"] not in attached:
+                ex.subnet_attach(name, x["vpc"], x["name"], x["relay_ip"])
+    else:
+        attached = set(ex.instance(name).get("private_networks") or [])
+        for x in rh.data["networks"]:
+            if x["name"] not in attached:
+                ex.privnet_attach(name, x["name"], x["relay_ip"])
     t0 = time.time()
     while rh.relay_tunnel().ssh("test -e /var/lib/v2v-relay-ready", timeout=30).returncode:
         if time.time() - t0 > timeout:
@@ -367,6 +453,7 @@ def create_relay(rh, ex, sender, timeout):
                "for i in $(seq 1 15); do sleep 2; systemctl restart dnsmasq && break; done\n"   # addresses must be up
                "networkctl --no-pager list | tail -n +2\n")
     p = rh.relay("sudo bash -s", input=script)
+    vpc_alias_routes(rh, ex)
     log(f"relay {name} ({rh.data['relay']['ip']}) ready: {', '.join(x['name'] + ' ' + x['relay_ip'] for x in rh.data['networks'])}")
     relay_permit(rh)
     return p
@@ -390,6 +477,15 @@ def make_shadow(rh, x, st, ex, timeout):
                  security_groups=[], anti_affinity_groups=[], errors=[], warnings=[], notes=[],
                  networks=[{**y, "network": nets[y["network"]], **({"name": "front"} if y["network"] == "public" else {})}
                            for y in p.get("networks") or [{"network": "public", "mode": "dhcp"}]])
+        if net_kind(rh) == "vpc":
+            by_name = {x["name"]: x for x in rh.data["networks"]}
+            mine = {y["network"] for y in p["networks"]}
+            for y in p["networks"]:
+                x = by_name[y["network"]]
+                net = ipaddress.ip_network(x["cidr"])
+                y.update(kind="vpc", vpc=x["vpc"], cidr=str(net), router=str(net.network_address + 1),
+                         routes=[] if x["role"] == "front" else
+                         [z["cidr"] for z in rh.data["networks"] if z["role"] == "private" and z["name"] not in mine])
         sh = State.new(sname, p)
         sh.data.update(rehearsal=rh.name, rehearsal_of=st.name)
         sh.save()
@@ -407,25 +503,32 @@ def make_shadow(rh, x, st, ex, timeout):
             ud = f.name
         try:
             log(f"creating the copy's receiver {name} ({p['template']}, no public IP)")
-            inst = ex.instance_create(name, p["template"], p["convert_type"], p["root_gb"], [], ud,
+            vpc = rh.data.get("vpc") if net_kind(rh) == "vpc" else None
+            inst = ex.instance_create(name, p["template"], p["convert_type"], p["root_gb"],
+                                      [rh.data["sg"]] if vpc else [], ud,
                                       {LABEL: sname, RH_LABEL: rh.name}, secureboot=p.get("secure_boot", False),
                                       tpm=p.get("tpm", False), template_visibility=p["template_visibility"],
-                                      public_ip="none", private_networks=[front])
+                                      public_ip="none", private_networks=[] if vpc else [front],
+                                      vpc=vpc, vpc_subnets=[(front, None)] if vpc else ())
         finally:
             os.unlink(ud)
         r["id"] = inst.get("id")
+    vpc = net_kind(rh) == "vpc"
     for _ in range(30):
-        r["ip"] = ex.privnet_leases(front).get(name)
+        r["ip"] = (ex.subnet_ips(rh.data["vpc"], front) if vpc else ex.privnet_leases(front)).get(name)
         if r["ip"]:
             break
         time.sleep(5)
     sh.save()
     permit(rh, r["ip"], *[y["ip"] for y in p["networks"] if y.get("ip")])
     wait_ssh(tunnel_for(sh), timeout)
-    ids = {ex.privnet(y["network"])["id"]: y["network"] for y in p["networks"]}
+    ids = {} if vpc else {ex.privnet(y["network"])["id"]: y["network"] for y in p["networks"]}
     r["nics"] = [{**z, "network": ids.get(z["network"], z["network"])} for z in ex.instance_nics(name)]
     sh.save()
     attach_networks(sh, ex)
+    if vpc:                             # plain SSH: the copy's agent is not installed yet
+        from .cli import learn_vpc_macs
+        learn_vpc_macs(sh, tunnel_for(sh))
     log(f"receiver up at {r['ip']} (through the relay), NICs: "
         + ", ".join(f"{z['network']} {z['mac']}" for z in r["nics"]))
     return sh
@@ -651,7 +754,19 @@ def airgap_check(rh, ex):
         extra = set(d.get("private_networks") or []) - names
         if extra:
             problems.append(f"{m['vm']}: the copy is attached to {sorted(extra)}")
-    for x in rh.data["networks"]:
+        if net_kind(rh) == "vpc":
+            other = {f"{z.get('vpc')}/{z['network']}" for z in ex.instance_nics(sh["receiver"]["name"])
+                     if z.get("vpc") and (z["vpc"] != rh.data["vpc"] or z["network"] not in names)}
+            if other:
+                problems.append(f"{m['vm']}: the copy is on {sorted(other)}")
+    if net_kind(rh) == "vpc":
+        relay = {x["relay_ip"] for x in rh.data["networks"]}
+        for r in (r for x in rh.data["networks"] for r in ex.routes(rh.data["vpc"], x["name"])):
+            tgt = str(r.get("target") or "").removeprefix("ip=")
+            if tgt not in relay:
+                problems.append(f"VPC {rh.data['vpc']}: route {r.get('destination')} -> {r.get('target')} "
+                                "(only the relay's DNS aliases belong there)")
+    for x in ([] if net_kind(rh) == "vpc" else rh.data["networks"]):
         if (ex.privnet(x["name"]).get("options") or {}).get("routers"):
             problems.append(f"{x['name']} hands out a router")
     p = rh.relay("cat /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding; "
@@ -674,6 +789,12 @@ def settings_of(base, a):
         s["ttl"] = a.ttl
     if getattr(a, "front_cidr", None):
         s["front_cidr"] = a.front_cidr
+    if s.get("network") not in FRONT_CIDR:
+        die(f"rehearsal network: {s.get('network')!r} (vpc, or private-network: deprecated)")
+    s["front_cidr"] = s.get("front_cidr") or FRONT_CIDR[s["network"]]
+    front = ipaddress.ip_network(s["front_cidr"], strict=False)
+    if s["network"] == "vpc" and not any(front.subnet_of(ipaddress.ip_network(r)) for r in RFC1918):
+        die(f"rehearsal front_cidr {front}: a VPC subnet takes RFC 1918 blocks only")
     s["hosts"] = {**(s.get("hosts") or {}), **dict(h.split("=", 1) for h in getattr(a, "host", None) or [])}
     for c in s["access"]:
         ipaddress.ip_network(c, strict=False)
@@ -746,13 +867,13 @@ def rehearse(name, members, settings, zone, a, consistent=None):
         if "networks" not in steps:
             rh.data["networks"] = layout(rh, sts, ex)
             rh.save()
-            from .plan import privnet_range
-            for x in rh.data["networks"]:
-                if not ex.exists("privnet", x["name"]):
-                    start, end, mask = privnet_range(x["cidr"])
-                    ex.privnet_create(x["name"], start, end, mask, f"exo-v2v rehearsal {name} (isolated)",
-                                      dns_servers=[x["relay_ip"]])
+            create_networks(rh, ex)
             rh.event("rehearsal networks: " + ", ".join(f"{x['name']} {x['cidr']}" for x in rh.data["networks"]))
+            for x in rh.data["networks"]:
+                if x.get("dns_unanswered"):
+                    rh.event(f"WARNING {x['name']}: the guests' resolver {', '.join(x['dns_unanswered'])} is an "
+                             "address the VPC keeps (router .1): the relay cannot answer there, so their DNS "
+                             "lookups time out (the copies stay isolated)")
             rh.mark("networks")
         if "relay" not in steps:
             sender = next((st["receiver"].get("sender_cidr") for st in sts.values()
@@ -1023,7 +1144,30 @@ def destroy(rh, a):
                 log(f"deleted snapshot {s['name']}")
             except ExoError as e:
                 log(f"snapshot {s['name']}: {e}")
-    for x in rh.data.get("networks", []):
+    if net_kind(rh) == "vpc" and rh.data.get("vpc"):
+        vpc = rh.data["vpc"]
+        for i in range(12):                     # detaching takes a moment after instance deletion
+            try:
+                if ex.exists("vpc", vpc):
+                    for x in ex.vpc(vpc).get("subnets") or []:
+                        for r in ex.routes(vpc, x["name"]):
+                            ex.route_delete(vpc, x["name"], r["id"])
+                        ex.subnet_delete(vpc, x["name"])
+                    ex.vpc_delete(vpc)
+                    log(f"deleted VPC {vpc} and its subnets")
+                break
+            except ExoError as e:
+                if i == 11:
+                    log(f"VPC {vpc} left: {e}")
+                time.sleep(10)
+        if rh.data.get("sg"):
+            try:
+                if ex.exists("sg", rh.data["sg"]):
+                    ex.sg_delete(rh.data["sg"])
+                    log(f"deleted security group {rh.data['sg']}")
+            except ExoError as e:
+                log(f"security group {rh.data['sg']} left: {e}")
+    for x in ([] if net_kind(rh) == "vpc" else rh.data.get("networks", [])):
         for i in range(12):                     # detaching takes a moment after instance deletion
             try:
                 if ex.exists("privnet", x["name"]):

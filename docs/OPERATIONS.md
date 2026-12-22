@@ -1,6 +1,6 @@
 # exo-v2v operations runbook
 
-> **Experimental.** exo-v2v 0.6.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2). Try it on non-critical VMs first; commands and behaviour may change.
+> **Experimental.** exo-v2v 0.7.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2 and de-fra-1). Try it on non-critical VMs first; commands and behaviour may change.
 
 ## 1. Replication appliance (once per vSphere environment)
 
@@ -184,7 +184,7 @@ the sources on, back end first. Members that were not converted yet keep syncing
 | `hot-added … never appeared as a block device` | The appliance has no free SCSI unit or a non-paravirtual controller only; add a pvscsi controller to the appliance. |
 | `Another task is already in progress` | Handled (waits/retries). If persistent: a snapshot consolidation is running on the source; wait. |
 | Cutover: `conversion failed` | `exo-v2v status -v NAME`; the receiver's `/var/log/v2v-convert.log` (via `ssh -i ~/.exo-v2v/NAME/id_ed25519 USER@IP`: `v2v` on a receiver template, `debian` or `ubuntu` (UEFI) on a stock one). The source stays off: fix and re-run `cutover`, or `rollback`. |
-| Guest has no network after cutover | `/var/log/v2v-netfix.log` on the guest (portal console). Static IP configs need the new Exoscale address. |
+| Guest has no network after cutover | `/var/log/v2v-netfix.log` on the guest (portal console). A static configuration on the public interface is switched to DHCP at the first boot (`dhcp:` lines in the log); a static address on another interface is kept. |
 | Data volume not mounted after cutover | `journalctl -b -u <mount>`; `exo-v2v status -v NAME` and the cutover log list what was rebuilt and what was left as is (e.g. an LV type other than linear/striped). See [Limitations](limitations.md). |
 | `plan` warns that the system disk is a guess | No boot order and no VMware Tools disk mapping. Start the VM with Tools running and plan again, or pass `--system-disk scsiX:Y`. |
 | Preflight: `spans the 512-sector system disk and 4Kn volumes … fold` | A volume group spans the system disk and another disk, and `plan` could not see it (no VMware Tools mapping). `cleanup --delete-instance`, then `plan --fold DISK`, `create`, `sync`. |

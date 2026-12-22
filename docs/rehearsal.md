@@ -1,6 +1,6 @@
 # Rehearsal
 
-> **Experimental.** exo-v2v 0.6.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2). Try it on non-critical VMs first; commands and behaviour may change.
+> **Experimental.** exo-v2v 0.7.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2 and de-fra-1). Try it on non-critical VMs first; commands and behaviour may change.
 
 A rehearsal starts **copies** of the migrated VMs on Exoscale, converted exactly
 as the cutover would convert them, so that you can check the application before
@@ -81,17 +81,19 @@ rehearsal:
 
 | Risk | What closes it |
 |---|---|
-| A copy writes to production (same hostnames and addresses) | The copies are created **without a public interface** (`--public-ip none`, set at creation on Exoscale) and attached only to **isolated private networks** created for the rehearsal, which hand out no router. There is no route to anything else |
-| Address conflicts | The rehearsal networks are separate networks: the copies keep the production addresses (10.20.0.31 ...) without meeting production |
+| A copy writes to production (same hostnames and addresses) | The copies are created **without a public interface** (`--public-ip none`, set at creation on Exoscale) and attached only to the subnets of a **VPC of the rehearsal's own** (0.7; before: isolated private networks), whose only routes lead to the relay's DNS addresses. There is no route to anything else |
+| Address conflicts | The rehearsal VPC is a separate network: the copies keep the production addresses (10.20.0.31 ...) without meeting production, whose subnets live in another VPC |
 | The relay as a way out | The relay does not route: IP forwarding off, nftables `forward` policy drop, no NAT. Its sshd accepts keys only, and forwards (`ssh -L`, `-W`) only to the copies' addresses (`PermitOpen`); no tunnels, no gateway ports, no agent forwarding |
 | Who reaches the relay | Its security group: SSH from the appliance and the `access` addresses only |
-| DNS | The rehearsal networks hand out the relay as DNS server; it also answers on the on-premises DNS addresses the guests have configured, when they fall inside a rehearsal network. It answers the names in `hosts`, refuses everything else at once, and logs every query |
+| DNS | The rehearsal networks hand out the relay as DNS server; it also answers on the on-premises DNS addresses the guests have configured, when they fall inside a rehearsal network (on a VPC: the relay holds them on its loopback, a subnet route sends them to it, and it is created with IP forwarding so that it may answer from them; its kernel still forwards nothing). It answers the names in `hosts`, refuses everything else at once, and logs every query |
+| Copies and relay on a VPC | Security groups filter VPC traffic: `v2v-RH-rh` lets the copies and the relay reach each other on the rehearsal subnets, nothing else |
 | Replication | Untouched: the copies come from Block Storage snapshots of the replicas and from one read of each replica's root disk (through its boot mask), while that migration's lock is held (minutes). The next sync is an ordinary delta. A production receiver, which allows no egress, may open SSH to the relay for that read; `destroy` closes it again |
 | The sources | Never touched: the copies come from Exoscale, not from vSphere |
 
 Before any copy boots its converted system, exo-v2v checks through the API that
-no copy has a public IP or any other network, that the rehearsal networks hand
-out no router, and that the relay's forwarding is off.
+no copy has a public IP or any other network (on a VPC: no subnet outside the
+rehearsal's VPC), that the rehearsal networks hand out no router (on a VPC: no
+route except to the relay), and that the relay's forwarding is off.
 
 In our lab, a 5-VM application (HAProxy, two application servers, PostgreSQL,
 a Windows Server member) ran as copies while production kept writing two rows
@@ -104,13 +106,18 @@ an address other than a copy refused.
 ## The sequence
 
 1. **Preflight**: every member synced, receiver templates present, quotas.
-2. **Networks**: the front network (DHCP, `front_cidr`) and a copy of every
-   private network the members use, same CIDR, the relay as DNS server.
+2. **Networks**: a VPC `v2v-RH-rh` with the front subnet (DHCP, `front_cidr`,
+   default `172.31.255.0/24`: VPC subnets take RFC 1918 blocks only) and a copy
+   of every private network the members use, same CIDR, the relay as DNS server
+   (`rehearsal: {network: private-network}` keeps managed private networks, front
+   `100.127.0.0/24`). Needs the exo CLI 1.104 or later.
 3. **Relay**: a small Debian instance (`standard.small`) with a public IP and a
-   NIC on every rehearsal network.
+   NIC on every rehearsal network (on a VPC: created with IP forwarding, its
+   addresses fixed on each subnet).
 4. **Copies' receivers**: the exo-v2v receiver template, no public IP, on the
    front network, then on the private networks with the members' addresses
-   (static leases). The appliance drives them through the relay.
+   (static leases, or fixed subnet addresses). The appliance drives them
+   through the relay.
 5. **Airgap check** (above).
 6. **Seed**, per member, its migration's lock held: snapshots of the production
    volumes become the copy's volumes (seconds); the production receiver streams

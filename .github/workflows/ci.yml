@@ -22,10 +22,40 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: sudo apt-get update -q && sudo apt-get install -y -q gdisk
+      - run: sudo apt-get update -q && sudo apt-get install -y -q gdisk mawk busybox
       - run: pip install pyvmomi pyyaml pytest
       - run: python -m pytest -q tests/
       - run: bash tests/test_netfix.sh
+      - name: netfix with mawk (Debian and Ubuntu guests) and busybox awk
+        run: |
+          mkdir -p /tmp/awk-mawk /tmp/awk-bb && ln -sf /usr/bin/mawk /tmp/awk-mawk/awk
+          printf '#!/bin/sh\nexec busybox awk "$@"\n' > /tmp/awk-bb/awk && chmod +x /tmp/awk-bb/awk
+          PATH=/tmp/awk-mawk:$PATH bash tests/test_netfix.sh
+          PATH=/tmp/awk-bb:$PATH bash tests/test_netfix.sh
+
+  exo-cli:
+    name: exo CLI ${{ matrix.exo }} has every command and flag exo-v2v calls
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        exo: ["1.102.0", "1.104.0", "latest"]   # oldest supported; oldest for VPC rehearsals; newest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml pytest
+      - name: exo ${{ matrix.exo }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${{ matrix.exo }}"
+          [ "$v" = latest ] && v=$(gh release view -R exoscale/cli --json tagName -q .tagName | sed 's/^v//')
+          gh release download "v$v" -R exoscale/cli -p "exoscale-cli_${v}_linux_amd64.tar.gz" -D /tmp/exo
+          tar -xzf "/tmp/exo/exoscale-cli_${v}_linux_amd64.tar.gz" -C /tmp/exo exo
+          /tmp/exo/exo version
+      - run: EXO_BIN=/tmp/exo/exo python -m pytest -q tests/test_exo_cli_surface.py
 
   vcsim:
     name: vCenter code paths (govmomi vcsim)

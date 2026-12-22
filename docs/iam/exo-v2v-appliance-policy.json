@@ -71,6 +71,35 @@
         {
           "action": "allow",
           "expression": "operation == 'update-reverse-dns-instance' && resources.instance.name.startsWith('v2v-')"
+        },
+        {
+          "action": "allow",
+          "expression": "operation in ['attach-instance-to-subnet', 'detach-instance-from-subnet'] && resources.instance.name.startsWith('v2v-')"
+        }
+      ]
+    },
+    "networking": {
+      "type": "rules",
+      "rules": [
+        {
+          "action": "allow",
+          "expression": "operation.startsWith('get-') || operation.startsWith('list-')"
+        },
+        {
+          "action": "allow",
+          "expression": "operation in ['create-vpc', 'create-subnet'] && parameters.name.startsWith('v2v-')"
+        },
+        {
+          "action": "allow",
+          "expression": "operation == 'delete-subnet' && resources.subnet.name.startsWith('v2v-')"
+        },
+        {
+          "action": "allow",
+          "expression": "operation == 'delete-vpc' && resources.vpc.name.startsWith('v2v-')"
+        },
+        {
+          "action": "allow",
+          "expression": "operation in ['create-route', 'delete-route'] && resources.subnet.name.startsWith('v2v-')"
         }
       ]
     },

@@ -1,6 +1,6 @@
 # exo-v2v architecture
 
-> **Experimental.** exo-v2v 0.6.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2). Try it on non-critical VMs first; commands and behaviour may change.
+> **Experimental.** exo-v2v 0.7.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2 and de-fra-1). Try it on non-critical VMs first; commands and behaviour may change.
 
 ## Components
 
@@ -223,7 +223,14 @@ names that no longer exist to NICs that are not configured, in order, across
 ifupdown, netplan, NetworkManager keyfiles and ifcfg; turns `allow-hotplug`
 into `auto` (the hotplug event may have fired before the fix); removes VMware
 OUI MAC pins and persistent-net rules; runs `netplan generate`; falls back to
-DHCP on the first NIC. Log: `/var/log/v2v-netfix.log`.
+DHCP on the first NIC. Log: `/var/log/v2v-netfix.log`. On the first boot only
+(marker `/var/lib/v2v-netfix/dhcp-checked`), the NICs that must use DHCP (the
+map's `dhcp` NICs; without a map, every NIC: a single migration has only its
+public one) lose a static IPv4 configuration written for VMware: ifupdown
+`inet static` → `inet dhcp`, netplan `addresses`/`gateway4`/`routes` →
+`dhcp4: true`, NetworkManager `method=manual` → `auto` (also profiles bound to
+no interface name), ifcfg `BOOTPROTO=dhcp`, networkd `DHCP=yes`. DNS settings
+stay. CI runs these tests with gawk, mawk and busybox awk.
 
 With a plan that maps NICs (groups), `POST /convert {"netmap": [...]}` carries
 the instance's NICs by MAC (`exo x get-instance`: the CLI's `instance show`

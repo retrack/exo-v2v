@@ -1,7 +1,7 @@
 # exo-v2v — warm migration of VMware vSphere VMs to Exoscale
 
 > [!WARNING]
-> **Experimental.** exo-v2v 0.6.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2). Try it on non-critical VMs first; commands and behaviour may change.
+> **Experimental.** exo-v2v 0.7.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2 and de-fra-1). Try it on non-critical VMs first; commands and behaviour may change.
 
 `exo-v2v` moves a running VMware VM to an Exoscale Compute instance with a
 downtime of minutes, regardless of disk size:
@@ -72,8 +72,8 @@ Read it at **https://retrack.github.io/exo-v2v/**, or in [`docs/`](docs/):
 ## Install
 
 ```bash
-pipx install https://github.com/retrack/exo-v2v/releases/download/v0.6.0/exo_v2v-0.6.0-py3-none-any.whl
-# or from source: pipx install git+https://github.com/retrack/exo-v2v@v0.6.0   (pulls pyvmomi)
+pipx install https://github.com/retrack/exo-v2v/releases/download/v0.7.0/exo_v2v-0.7.0-py3-none-any.whl
+# or from source: pipx install git+https://github.com/retrack/exo-v2v@v0.7.0   (pulls pyvmomi)
 exo config                          # Exoscale credentials for the exo CLI
 export VSPHERE_HOST=vcenter.example VSPHERE_USER=migration@vsphere.local VSPHERE_PASSWORD=…
 ```
@@ -160,8 +160,8 @@ Live migrations from ESXi 7.0 U3 to ch-gva-2 (VM running during replication):
 - 1 root disk + up to 5 data volumes per instance; root disk ≥ 10 GB. Disks
   carried inside the root disk (`--fold`) do not count.
 - A single migration gets one public NIC. In a [group](docs/groups.md), each port group maps to
-  the public interface or an Exoscale managed private network (addresses kept or renumbered); Elastic IPs
-  and Exoscale DNS records are handled ([Public IPs and DNS](docs/public.md)); no VPC yet.
+  the public interface or a subnet of an Exoscale VPC (addresses kept or renumbered; managed private
+  networks on request); Elastic IPs and Exoscale DNS records are handled ([Public IPs and DNS](docs/public.md)).
 - Windows data volumes must use NTFS clusters ≥ 4 KiB (the default); smaller
   clusters cannot be expressed in 4096-byte sectors. Windows **dynamic disks**
   and Storage Spaces disks are not supported as data disks (detected, left

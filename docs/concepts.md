@@ -1,6 +1,6 @@
 # How exo-v2v works
 
-> **Experimental.** exo-v2v 0.6.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2). Try it on non-critical VMs first; commands and behaviour may change.
+> **Experimental.** exo-v2v 0.7.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2 and de-fra-1). Try it on non-critical VMs first; commands and behaviour may change.
 
 exo-v2v moves a running VMware vSphere virtual machine to an Exoscale Compute
 instance. The VM keeps running while its disks are copied. It is stopped only
@@ -116,7 +116,7 @@ These adjustments are automatic:
 
 | Difference | What exo-v2v does |
 |---|---|
-| Network interfaces get new names and MAC addresses | A first-boot service maps the old interface names in the network configuration to the new ones, removes VMware MAC pinning, and falls back to DHCP. In a group it follows a map by MAC address: a static address moves to the private network NIC that keeps it, the public interface gets DHCP |
+| Network interfaces get new names and MAC addresses | A first-boot service maps the old interface names in the network configuration to the new ones, removes VMware MAC pinning, and falls back to DHCP. At the first boot, a static address on an interface that must use DHCP (the public one) is switched to DHCP. In a group it follows a map by MAC address: a static address moves to the private network NIC that keeps it, the public interface gets DHCP |
 | Block Storage volumes use 4096-byte sectors; VMware disks use 512 | Partition tables are rewritten for 4096-byte sectors. NTFS volumes are adapted in place. XFS and ext filesystems that only work with 512-byte sectors are rebuilt on a new volume with the same identifiers, as partitions or as LVM logical volumes (a volume group spread over several volumes is rebuilt across new ones, with the same LVM identifiers). The original volumes are kept as rollback copies |
 | Windows keeps new disks offline | A first-boot task sets the SAN policy to `OnlineAll` and brings the data disks online |
 | Secure Boot and TPM | The instance is created with Secure Boot and a TPM when the source VM has them |

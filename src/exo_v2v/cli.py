@@ -223,6 +223,8 @@ def cmd_create(a):
     if not template_mode:
         log("receiver installs its packages and kexecs into RAM (5-15 min)")
     wait_receiver(st, timeout=a.timeout)
+    if any(x.get("vpc") for x in st["receiver"].get("nics", [])):
+        learn_vpc_macs(st, tunnel_for(st))      # plain SSH, no API tunnel needed
     if p["os_family"] == "windows":
         with tunnel_for(st) as t:
             win_support(t)          # staged now: not part of the cutover downtime
@@ -257,14 +259,56 @@ def attach_networks(st, ex):
     nets = [n for n in p.get("networks", []) if n["network"] != "public"]
     if not p.get("networks"):
         return                         # a single migration: no network map
-    have = {n["network"] for n in r.get("nics", [])}
+    privs = [n for n in nets if n.get("kind", "private-network") == "private-network"]
+    ids = {ex.privnet(n["network"])["id"]: n["network"] for n in privs}
+    have = {ids.get(x["network"], x["network"]) for x in ex.instance_nics(r["name"])}
     for n in nets:
-        if n["network"] not in have:
+        if n["network"] in have:
+            continue
+        if n.get("kind") == "vpc":
+            ex.subnet_attach(r["name"], n["vpc"], n["network"], n.get("ip"))
+            log(f"subnet {n['network']} of VPC {n['vpc']} attached" + (f" ({n['ip']})" if n.get("ip") else ""))
+        else:
             ex.privnet_attach(r["name"], n["network"], n.get("ip"))
             log(f"private network {n['network']} attached" + (f" ({n['ip']}, static lease)" if n.get("ip") else ""))
-    ids = {ex.privnet(n["network"])["id"]: n["network"] for n in nets}
+    old = {x["network"]: x.get("mac") for x in r.get("nics", [])}
     r["nics"] = [{**x, "network": ids.get(x["network"], x["network"])} for x in ex.instance_nics(r["name"])]
+    for x in r["nics"]:                 # VPC NICs: MACs learned from the receiver (learn_vpc_macs)
+        if x.get("vpc") and not x.get("mac") and old.get(x["network"]):
+            x["mac"] = old[x["network"]]
     st.save()
+
+
+def learn_vpc_macs(st, t, timeout=180):
+    """The API gives no MAC for a VPC NIC (and it changes when a subnet is re-attached): the
+    receiver leases each subnet's fixed address by DHCP, so its address says which NIC is which."""
+    r = st["receiver"]
+    vn = [x for x in r.get("nics", []) if x.get("vpc")]
+    if not vn:
+        return
+    t0, seen = time.time(), {}
+    while True:
+        p = t.ssh("ip -j addr show", timeout=30)      # not -4: that leaves the MAC ("address") out
+        if p.returncode == 0:
+            try:
+                for i in json.loads(p.stdout or "[]"):
+                    for a in i.get("addr_info") or []:
+                        if a.get("family") == "inet" and i.get("address"):
+                            seen[a.get("local")] = i["address"]
+            except ValueError:
+                pass
+        missing = [x for x in vn if x.get("ipv4") not in seen]
+        if not missing or time.time() - t0 > timeout:
+            break
+        time.sleep(5)
+    for x in vn:
+        if x.get("ipv4") in seen:
+            x["mac"] = seen[x["ipv4"]]
+    st.save()
+    if missing:
+        die("receiver: no address on " + ", ".join(f"{x['network']} ({x.get('ipv4')})" for x in missing)
+            + " after DHCP: is the subnet attached? (`exo compute instance show`)")
+    log("VPC NICs: " + ", ".join(f"{x['network']} {x['ipv4']} = {x['mac']}" for x in vn))
 
 
 def netmap_of(st):
@@ -278,6 +322,8 @@ def netmap_of(st):
         e = {"mac": macs[n["network"]], "mode": n["mode"]}
         if n.get("ip"):
             e.update(ip=n["ip"], prefix=n["prefix"], nogw=bool(n.get("nogw")))
+        if n.get("kind") == "vpc":
+            e["vpc"] = {"router": n["router"], "routes": [n["cidr"], *n.get("routes", [])]}
         if n.get("from"):
             e["from"] = n["from"]
         out.append(e)
@@ -936,6 +982,7 @@ def convert(st, ex, t, extra=None):
                 log("converting (virt-v2v-in-place on the receiver, then 4Kn + network fix-ups)")
                 steps["convert_started"] = time.time()
                 st.save()
+                learn_vpc_macs(st, t, timeout=60)      # a re-attached subnet has a new MAC
                 t.post("/convert", {"netmap": netmap_of(st), **(extra or {})})
             while (c := t.get("/convert"))["state"] == "running":
                 time.sleep(15)

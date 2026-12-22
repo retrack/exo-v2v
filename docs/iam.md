@@ -1,6 +1,6 @@
 # IAM role for the replication appliance
 
-> **Experimental.** exo-v2v 0.6.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2). Try it on non-critical VMs first; commands and behaviour may change.
+> **Experimental.** exo-v2v 0.7.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2 and de-fra-1). Try it on non-critical VMs first; commands and behaviour may change.
 
 The replication appliance calls the Exoscale API through the `exo` CLI. Give it
 an API key bound to a dedicated role, not your account's own key.
@@ -53,7 +53,13 @@ checked `parameters.labels`, while rules on names worked.
 | 15 | Creating Elastic IPs whose description starts with `v2v-` (`--elastic-ip new`) |
 | 16 | Attaching, detaching, setting the reverse DNS of, and deleting `v2v-*` Elastic IPs (by description: an Elastic IP you bring needs a description starting with `v2v-`, or a rule of your own) |
 | 17 | Setting the reverse DNS of a `v2v-*` instance |
-| 18 | DNS: reading domains and records, updating records (the [DNS switch](public.md#dns-records)); no domain or record is created or deleted. Narrow it to your domains, or drop it if you do not switch DNS with exo-v2v |
+| 18 | Attaching `v2v-*` instances to VPC subnets, and detaching them (Exoscale checks these under `compute`) |
+| 19 | Networking (`networking` service): reading VPCs, subnets and routes |
+| 20 | Networking: creating `v2v-*` VPCs and subnets (0.7: group private networks and rehearsals are VPC subnets by default; a VPC you name in the manifest is used, not created, and gets `v2v-*` subnets) |
+| 21 | Networking: deleting `v2v-*` subnets |
+| 22 | Networking: deleting `v2v-*` VPCs |
+| 23 | Networking: adding and deleting routes of `v2v-*` subnets (a rehearsal sends the guests' resolver addresses to its relay) |
+| 24 | DNS: reading domains and records, updating records (the [DNS switch](public.md#dns-records)); no domain or record is created or deleted. Narrow it to your domains, or drop it if you do not switch DNS with exo-v2v |
 
 Everything else is denied, including every other Exoscale service. The
 operations in the rules are the ones exo-v2v calls through `exo` 1.103:
@@ -73,11 +79,20 @@ that operation) and `delete-block-storage-snapshot` for rehearsals. 0.4.1 adds
 cutover, which removes that rule before it stops the source (without the permission the cutover
 stops there, with nothing stopped).
 
-0.6.0 adds rules 15 to 18 (Elastic IPs, reverse DNS, DNS records). They follow
-the operation names of the Exoscale API but were not yet exercised under a
-restricted key in our lab (the lab ran them with an unrestricted one): if a
-call is refused, the command stops with `Forbidden` before anything else
-changes, and the rule to widen is the one above.
+0.6.0 adds rules 15 to 17 and 24 (Elastic IPs, reverse DNS, DNS records). Tested under the
+restricted key (2026-12-03), with the calls exo-v2v makes: a `v2v-` Elastic IP is created, attached,
+given a reverse DNS name, detached and deleted, and a `v2v-*` instance gets its reverse DNS name; an
+Elastic IP described otherwise cannot be created, attached, renamed or deleted. DNS records are read
+and updated; adding or removing a record, or deleting a domain, is refused. If a call is refused,
+the command stops with `Forbidden` before anything else changes, and the rule to widen is the one
+above.
+
+0.7.0 adds rules 18 to 23 for VPC subnets, the default for a group's private networks now that
+Exoscale's managed private networks are deprecated. VPCs, subnets and routes belong to Exoscale's
+`networking` service, not `compute`: a role without a `networking` section refuses them all
+("Forbidden by role policy for networking"), while attaching an instance to a subnet is checked
+under `compute`. Tested under the restricted key (2026-12-01): `v2v-*` VPCs and subnets are created,
+attached to and deleted, their routes added and deleted; other names are refused.
 
 To update an existing role: `exo iam role update exo-v2v-appliance --policy - < docs/iam/exo-v2v-appliance-policy.json`.
 

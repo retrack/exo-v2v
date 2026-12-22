@@ -13,6 +13,8 @@
    exist on KVM; virt-v2v does not rewrite ifupdown/netplan/NM configs. `netfix()`
    installs a first-boot oneshot (`v2v-netfix.service`, every boot, idempotent)
    that maps stale interface names to the NICs present before networking starts.
+   On the first boot it also moves the NICs that must be on DHCP (the public one)
+   from a static address written for VMware to DHCP.
 
 CLI (on the receiver, from RAM, disks not mounted):
   guestfix.py analyze /dev/vdb [...]      # JSON report, no writes
@@ -829,6 +831,8 @@ NETFIX_SH = r'''#!/bin/sh
 #                                      <old>, renumbered to <addr>) moves to this NIC
 #   <mac> dhcp                         this NIC gets a DHCP config if it has none
 #   <mac> eip <addr>/32                an Elastic IP (v2v-eip.service puts it on lo)
+# First boot only: the map's dhcp NICs (no map: every NIC, a single migration has only its
+# public NIC) lose a static address written for VMware, which cannot work there.
 R="${V2V_ROOT:-}"; SYS="${V2V_SYS:-/sys}"
 LOG="$R/var/log/v2v-netfix.log"; mkdir -p "$R/var/log"
 exec >>"$LOG" 2>&1
@@ -925,6 +929,85 @@ for old in $STALE; do
   echo "map $old -> $new"
   rename "$old" "$new"
 done
+# 2b. first boot only: the NICs that must be on DHCP lose a static address written for
+#     VMware (it cannot work on an Exoscale public interface). DNS settings stay. Later boots
+#     leave the config alone: it is the owner's from then on.
+NP_DHCP='
+BEGIN { PAD = "                                                            " }
+function col(x) { match(x, /[^ ]/); return RSTART }
+NR != FNR && !found { print; next }
+{
+  line = $0; out = 1
+  if (FNR == 1) { e = 0; b = 0; ind = -1 }
+  if (line ~ /^[[:space:]]*ethernets:/) { e = 1; ind = -1; b = 0 }
+  else if (e && line ~ /[^[:space:]]/ && line !~ /^[[:space:]]*#/) {
+    k = col(line)
+    if (k == 1) { e = 0; b = 0 }
+    else if (line ~ /^[[:space:]]+[A-Za-z0-9._-]+:[[:space:]]*$/ && (ind < 0 || k == ind)) {
+      if (ind < 0) ind = k
+      c = line; sub(/^[[:space:]]+/, "", c); sub(/:.*/, "", c); b = (c == n); ci = -1; skip = 0; hdr = b
+    }
+    else if (k <= ind) { b = 0; if (k < ind) e = 0 }
+    else if (b) {
+      if (ci < 0) ci = k
+      if (NR == FNR) { if (k == ci && line ~ /^[[:space:]]*addresses:/) found = 1 }
+      else if (skip && (k > skip || (k == skip && line ~ /^[[:space:]]*-/))) out = 0
+      else {
+        skip = 0
+        if (hdr) { print substr(PAD, 1, ci - 1) "dhcp4: true"; hdr = 0 }
+        if (k == ci && line ~ /^[[:space:]]*(addresses|gateway4|gateway6|routes|dhcp4):/) { skip = k; out = 0 }
+      }
+    }
+  }
+  if (NR != FNR && out) print line
+}'
+nm_to_dhcp() {   # $1 keyfile, $2 what it is for
+  awk '/^\[/{s=($0=="[ipv4]")} s&&/^method=manual$/{m=1} END{exit !m}' "$1" || return 0
+  awk '/^\[/{s=($0=="[ipv4]")} s&&/^method=manual$/{print "method=auto"; next} s&&/^(address[0-9]*|addresses|gateway|route[0-9]*|route[0-9]*_options|routes)=/{next} {print}' "$1" > "$1.v2v" && cat "$1.v2v" > "$1" && rm -f "$1.v2v"
+  echo "dhcp: $2: NetworkManager static -> auto (${1#$R})"
+}
+to_dhcp() {   # $1: a NIC whose static config (from VMware) becomes DHCP
+  for f in $IFUP; do
+    [ -f "$f" ] && awk -v n="$1" '$1=="iface"&&$2==n&&$3=="inet"&&$4=="static"{m=1} END{exit !m}' "$f" || continue
+    awk -v n="$1" '
+      $1=="iface"{s=($2==n&&$3=="inet"&&$4=="static"); if(s){$4="dhcp"}}
+      $1~/^(auto|allow-|source|mapping)/{s=0}
+      s&&($1=="address"||$1=="netmask"||$1=="gateway"||$1=="broadcast"||$1=="network"||$1=="pointopoint"){next}
+      s&&($1=="up"||$1=="post-up")&&/default/{next}
+      {print}' "$f" > "$f.v2v" && cat "$f.v2v" > "$f" && rm -f "$f.v2v"
+    echo "dhcp: $1: ifupdown static -> dhcp (${f#$R})"
+  done
+  for f in $NETPLAN; do
+    awk -v n="$1" "$NP_DHCP" "$f" "$f" > "$f.v2v" || { rm -f "$f.v2v"; continue; }
+    if cmp -s "$f" "$f.v2v"; then rm -f "$f.v2v"
+    else cat "$f.v2v" > "$f"; rm -f "$f.v2v"; echo "dhcp: $1: netplan addresses -> dhcp4 (${f#$R})"; fi
+  done
+  for f in $NMKEY; do grep -q "^interface-name=$1\$" "$f" && nm_to_dhcp "$f" "$1"; done
+  f="$R/etc/sysconfig/network-scripts/ifcfg-$1"
+  if [ -f "$f" ] && grep -qE '^IPADDR[0-9]*=' "$f"; then
+    sed -i -E -e '/^(IPADDR|PREFIX|NETMASK|GATEWAY)[0-9]*=/d' -e 's/^BOOTPROTO=.*/BOOTPROTO=dhcp/' "$f"
+    grep -q '^BOOTPROTO=' "$f" || echo 'BOOTPROTO=dhcp' >> "$f"
+    [ -f "$R/etc/sysconfig/network" ] && sed -i -E '/^GATEWAY(DEV)?=/d' "$R/etc/sysconfig/network"
+    echo "dhcp: $1: ifcfg static -> dhcp (${f#$R})"
+  fi
+  for f in $NETWORKD; do
+    grep -q "^Name=$1\$" "$f" && grep -q '^Address=' "$f" || continue
+    sed -i -E '/^(Address|Gateway)=/d' "$f"
+    if grep -q '^DHCP=' "$f"; then sed -i 's/^DHCP=.*/DHCP=yes/' "$f"
+    elif grep -q '^\[Network\]' "$f"; then sed -i '/^\[Network\]/a DHCP=yes' "$f"
+    else printf '[Network]\nDHCP=yes\n' >> "$f"; fi
+    echo "dhcp: $1: networkd static -> DHCP (${f#$R})"
+  done
+}
+CHECKED="$R/var/lib/v2v-netfix/dhcp-checked"
+if [ ! -f "$CHECKED" ]; then
+  if [ -f "$MAP" ]; then MUST="$DHCPW"; else MUST="$NICS"; fi
+  for n in $(for x in $MUST; do echo "$x"; done | awk '!s[$0]++'); do to_dhcp "$n"; done
+  for f in $NMKEY; do   # an ethernet profile bound to no name (its VMware MAC pin goes below) fits any NIC
+    grep -q '^interface-name=' "$f" || ! grep -qE '^type=(ethernet|802-3-ethernet)$' "$f" || nm_to_dhcp "$f" "any NIC"
+  done
+  mkdir -p "${CHECKED%/*}" && : > "$CHECKED"
+fi
 # 3. no default route through a private network (no router there): the public NIC has it
 for n in $NOGW; do
   for f in $IFUP; do [ -f "$f" ] && awk -v n="$n" '$1=="iface"{s=($2==n)} $1~/^(auto|allow-|source|mapping)/{s=0} s&&($1=="gateway"||(($1=="up"||$1=="post-up")&&/default/)){next} {print}' "$f" > "$f.v2v" && cat "$f.v2v" > "$f" && rm -f "$f.v2v"; done
@@ -1175,8 +1258,66 @@ def win_eip_ps1(netmap):
 
 def win_static_ps1(netmap):
     rows = [f'  @{{ Mac = "{e["mac"].upper().replace(":", "-")}"; Ip = "{e["ip"]}"; Len = {int(e["prefix"])} }}'
-            for e in netmap or [] if e.get("mode") == "static"]
+            for e in netmap or [] if e.get("mode") == "static" and not e.get("vpc")]
     return WIN_STATIC_PS1.replace("{maps}", ",\n".join(rows)) if rows else None
+
+
+WIN_VPC_PS1 = r"""# exo-v2v: NICs on Exoscale VPC subnets. A VPC subnet is routed (the NIC cannot
+# reach a neighbour on-link): its DHCP server hands out the instance's fixed address
+# as a /32 with routes through the subnet's router, so these NICs go to DHCP (DNS
+# servers configured on them stay), plus persistent routes to the group's other
+# subnets through the router. Retries until the virtio adapters exist (drivers
+# install at first boot) and have their lease, then removes its task.
+$maps = @(
+{maps}
+)
+$log = "$env:ProgramData\exo-v2v\vpc.log"
+for ($i = 0; $i -lt 90; $i++) {
+  $left = 0
+  foreach ($m in $maps) {
+    try {
+      $a = Get-NetAdapter -ErrorAction Stop | Where-Object { $_.MacAddress -eq $m.Mac }
+      if (-not $a) { $left++; continue }
+      $if = Get-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction Stop
+      if ($if.Dhcp -ne "Enabled") {
+        Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+          Where-Object { $_.PrefixOrigin -eq "Manual" } | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+        Get-NetRoute -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+          Where-Object { $_.NextHop -ne "0.0.0.0" } | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+        Set-NetIPInterface -InterfaceIndex $a.ifIndex -Dhcp Enabled -ErrorAction Stop
+        ipconfig /renew "$($a.Name)" | Out-Null
+        "$(Get-Date -Format o) $($a.Name) $($m.Mac): DHCP" | Add-Content $log
+      }
+      $lease = Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.PrefixOrigin -eq "Dhcp" }
+      if (-not $lease) { $left++; continue }
+      foreach ($r in $m.Routes) {
+        if (-not (Get-NetRoute -InterfaceIndex $a.ifIndex -DestinationPrefix $r -ErrorAction SilentlyContinue)) {
+          New-NetRoute -InterfaceIndex $a.ifIndex -DestinationPrefix $r -NextHop $m.Router -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
+          "$(Get-Date -Format o) $($a.Name): $r via $($m.Router)" | Add-Content $log
+        }
+      }
+    } catch { $left++; "$(Get-Date -Format o) $($m.Mac): $($_.Exception.Message)" | Add-Content $log }
+  }
+  if ($left -eq 0) {
+    "$(Get-Date -Format o) done" | Add-Content $log
+    schtasks /delete /tn exo-v2v-vpc /f | Out-Null
+    exit 0
+  }
+  Start-Sleep -Seconds 10
+}
+exit 1
+"""
+
+
+def win_vpc_ps1(netmap):
+    rows = []
+    for e in netmap or []:
+        if e.get("vpc"):
+            routes = ", ".join(f'"{r}"' for r in e["vpc"]["routes"][1:])   # its own subnet: from DHCP
+            rows.append(f'  @{{ Mac = "{e["mac"].upper().replace(":", "-")}"; Router = "{e["vpc"]["router"]}"; '
+                        f'Routes = @({routes}) }}')
+    return WIN_VPC_PS1.replace("{maps}", ",\n".join(rows)) if rows else None
 
 
 def winfix(root_disk, root, env, netmap=None):
@@ -1190,6 +1331,10 @@ def winfix(root_disk, root, env, netmap=None):
             files.append(("static-ip.ps1", static, "9010-exo-v2v-static-ip.bat",
                           WIN_TASK_BAT.format(ps1="static-ip.ps1", bat="9010-exo-v2v-static-ip.bat",
                                               task="exo-v2v-static-ip")))
+        vpc = win_vpc_ps1(netmap)
+        if vpc:
+            files.append(("vpc.ps1", vpc, "9015-exo-v2v-vpc.bat",
+                          WIN_TASK_BAT.format(ps1="vpc.ps1", bat="9015-exo-v2v-vpc.bat", task="exo-v2v-vpc")))
         eip = win_eip_ps1(netmap)
         if eip:
             files.append(("elastic-ip.ps1", eip, "9020-exo-v2v-elastic-ip.bat",
@@ -1210,6 +1355,7 @@ def winfix(root_disk, root, env, netmap=None):
         if rc:
             return {"applied": False, "reason": err.strip()[-300:]}
     fix = "online disks (SAN policy OnlineAll)" + (", static addresses on the private networks" if static else "") \
+        + (", VPC NICs on DHCP with routes through the subnet routers" if vpc else "") \
         + (", Elastic IPs on the public NIC (made static)" if eip else "")
     return {"applied": True, "root": root, "distro": "windows", "fix": fix}
 
@@ -1227,6 +1373,71 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 """
+
+
+VPC_SH = r"""#!/bin/sh
+# v2v-vpc - installed by exo-v2v. An Exoscale VPC subnet is routed: each NIC
+# sends through its subnet's router and cannot reach a neighbour on-link (ARP
+# gets no answer). Every boot, once the network is up, each VPC NIC gets its
+# address as a /32, its router on-link, and its subnet plus the group's other
+# subnets through that router. A NIC on DHCP already has the /32 (the VPC's
+# DHCP server hands out the fixed address): it only gets the extra routes.
+# /etc/v2v-vpc.list: <mac> <addr|-> <router> <cidr> [<cidr> ...]
+R="${V2V_ROOT:-}"; SYS="${V2V_SYS:-/sys}"
+mkdir -p "$R/var/log"; exec >>"$R/var/log/v2v-vpc.log" 2>&1
+echo "== $(date -Is 2>/dev/null || date) v2v-vpc"
+nic_by_mac() {
+  for d in "$SYS"/class/net/*; do
+    [ "$(tr 'A-Z' 'a-z' < "$d/address" 2>/dev/null)" = "$1" ] && basename "$d" && return
+  done
+}
+grep -v '^#' "$R/etc/v2v-vpc.list" | while read -r mac addr router cidrs; do
+  [ -n "$mac" ] || continue
+  dev=$(nic_by_mac "$(echo "$mac" | tr 'A-Z' 'a-z')")
+  [ -n "$dev" ] || { echo "no NIC with MAC $mac"; continue; }
+  i=0
+  while [ $i -lt 90 ]; do        # the static config or the DHCP lease puts the address on
+    if [ "$addr" = - ]; then ip -4 -o addr show dev "$dev" | grep -q ' inet ' && break
+    else ip -4 -o addr show dev "$dev" | grep -q " $addr/" && break; fi
+    sleep 1; i=$((i+1))
+  done
+  if [ "$addr" != - ]; then
+    pfx=$(ip -4 -o addr show dev "$dev" | awk -v a="$addr" '{split($4, x, "/"); if (x[1] == a) print x[2]}' | head -1)
+    if [ -z "$pfx" ]; then
+      ip link set "$dev" up; ip addr add "$addr/32" dev "$dev" && echo "$dev: $addr/32 (no config held it)"
+    elif [ "$pfx" != 32 ]; then
+      ip addr del "$addr/$pfx" dev "$dev" && ip addr add "$addr/32" dev "$dev" && echo "$dev: $addr/$pfx -> /32"
+    fi
+  fi
+  ip route replace "$router" dev "$dev" scope link
+  for c in $cidrs; do
+    ip route replace "$c" via "$router" dev "$dev" onlink && echo "$dev: $c via $router"
+  done
+done
+exit 0
+"""
+
+VPC_UNIT = """[Unit]
+Description=v2v: routes through the Exoscale VPC routers (routed /32 subnets)
+After=network-online.target NetworkManager.service systemd-networkd.service networking.service network.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/v2v-vpc
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def vpc_list(netmap):
+    """/etc/v2v-vpc.list for the guest (see VPC_SH), or None without VPC NICs."""
+    rows = [f"{e['mac']} {e.get('ip') or '-'} {e['vpc']['router']} {' '.join(e['vpc']['routes'])}"
+            for e in netmap or [] if e.get("vpc")]
+    return "# exo-v2v: VPC NICs: MAC, address, subnet router, routes through it\n" + "\n".join(rows) + "\n" \
+        if rows else None
 
 
 def eips_of(netmap):
@@ -1279,6 +1490,11 @@ def netfix(root_disk, netmap=None):
                    + "".join(f"{a}/32\n" for a in eips_of(netmap)), "0644", "etc_t"),
                   ("/etc/systemd/system/v2v-eip.service", EIP_UNIT, "0644", "systemd_unit_file_t")]
         links.append("v2v-eip.service")
+    if vpc_list(netmap):    # routed VPC subnets: /32 + routes through each subnet's router
+        files += [("/usr/local/sbin/v2v-vpc", VPC_SH, "0755", "bin_t"),
+                  ("/etc/v2v-vpc.list", vpc_list(netmap), "0644", "etc_t"),
+                  ("/etc/systemd/system/v2v-vpc.service", VPC_UNIT, "0644", "systemd_unit_file_t")]
+        links.append("v2v-vpc.service")
     wants = "/etc/systemd/system/multi-user.target.wants/"
     with tempfile.TemporaryDirectory() as td:
         lines = ["mkdir-p /usr/local/sbin", "mkdir-p /etc/systemd/system/multi-user.target.wants"]
@@ -1298,7 +1514,7 @@ def netfix(root_disk, netmap=None):
         if rc:
             return {"applied": False, "reason": err.strip()[-300:]}
     return {"applied": True, "root": root, "distro": distro, "selinux_labelled": selinux,
-            "map": netfix_map(netmap), "elastic_ips": eips_of(netmap)}
+            "map": netfix_map(netmap), "elastic_ips": eips_of(netmap), "vpc": vpc_list(netmap)}
 
 
 def main():

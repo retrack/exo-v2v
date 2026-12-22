@@ -47,7 +47,8 @@ class Exo:
     # --- instances ---
     def instance_create(self, name, template, itype, disk_gb, security_groups, user_data, labels,
                         ssh_keys=(), secureboot=False, tpm=False, template_visibility="public",
-                        anti_affinity_groups=(), public_ip=None, private_networks=()):
+                        anti_affinity_groups=(), public_ip=None, private_networks=(), vpc=None,
+                        vpc_subnets=(), ip_forwarding=False):
         args = ["compute", "instance", "create", name, "-z", self.zone, "--template", template,
                 "--instance-type", itype, "--disk-size", str(disk_gb),
                 "--cloud-init", user_data, "--cloud-init-compress"]
@@ -55,6 +56,12 @@ class Exo:
             args += ["--public-ip", public_ip]
         for n in private_networks:          # a private instance needs one to have any NIC
             args += ["--private-network", n]
+        if ip_forwarding:                   # create-time only: lets the instance send from addresses
+            args.append("--ip-forwarding")  # not its own on a VPC (a rehearsal relay's DNS aliases)
+        if vpc_subnets:                     # [(subnet, ipv4 or None)] of one VPC
+            args += ["--vpc", vpc]
+            for s, ip in vpc_subnets:
+                args += ["--vpc-subnet", f"{s},ipv4={ip}" if ip else s]
         for g in anti_affinity_groups:      # create-time only on Exoscale
             args += ["--anti-affinity-group", g]
         if template_visibility != "public":
@@ -116,12 +123,16 @@ class Exo:
         return self.run(*args, json_out=False)
 
     def instance_nics(self, name):
-        """[{"network": "public" | private network id, "mac"}] in the order the
-        instance sees them (the CLI's `instance show` has no MACs; the API does)."""
+        """[{"network": "public" | private network id | VPC subnet name, "mac"}] in the order the
+        instance sees them (the CLI's `instance show` has no MACs; the API does, except for VPC
+        subnets: their entries carry "vpc" and "ipv4", and "mac": None)."""
         raw = self.run("x", "get-instance", self.instance(name)["id"], "--zone", self.zone, json_out=False)
         d = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
+        vpc = d.get("vpc") or {}
         return ([{"network": "public", "mac": d["mac-address"]}] if d.get("mac-address") else []) + \
-            [{"network": p["id"], "mac": p["mac-address"]} for p in d.get("private-networks", [])]
+            [{"network": p["id"], "mac": p["mac-address"]} for p in d.get("private-networks", [])] + \
+            [{"network": x["name"], "vpc": vpc.get("name"), "ipv4": x.get("ipv4"), "mac": None}
+             for x in vpc.get("subnets") or []]     # the API has no MAC for VPC NICs: the receiver tells
 
     def instance_rename(self, name, new):
         return self.run("compute", "instance", "update", name, "-z", self.zone, "--name", new, json_out=False)
@@ -210,6 +221,70 @@ class Exo:
     def privnet_delete(self, name):
         return self.run("compute", "private-network", "delete", name, "-z", self.zone, "-f", json_out=False)
 
+    # --- VPCs and their subnets (managed private networks are deprecated since exo 1.105) ---
+    def vpc(self, name):
+        return self.run("networking", "vpc", "show", name, "-z", self.zone)
+
+    def vpc_create(self, name, description="exo-v2v", dns_servers=(), ntp_servers=(), domain_search=()):
+        args = ["networking", "vpc", "create", name, "-z", self.zone, "--description", description]
+        for flag, vals in (("--dns-server", dns_servers), ("--ntp-server", ntp_servers),
+                           ("--domain-search", domain_search)):
+            for v in vals:                  # DHCP options 6, 42, 119: for every subnet of the VPC
+                args += [flag, v]
+        return self.run(*args)
+
+    def vpc_delete(self, name):
+        return self.run("networking", "vpc", "delete", name, "-z", self.zone, "-f", json_out=False)
+
+    def subnet(self, vpc, name):
+        return self.run("networking", "vpc", "subnet", "show", vpc, name, "-z", self.zone)
+
+    def subnet_create(self, vpc, name, cidr, description="exo-v2v"):
+        return self.run("networking", "vpc", "subnet", "create", vpc, name, "-z", self.zone,
+                        "--ipv4-block", cidr, "--address-family", "inet4", "--address-space", "private",
+                        "--description", description)
+
+    def subnet_delete(self, vpc, name):
+        return self.run("networking", "vpc", "subnet", "delete", vpc, name, "-z", self.zone, "-f",
+                        json_out=False)
+
+    def subnet_ips(self, vpc, name):
+        """{instance name: IPv4} of a VPC subnet."""
+        return {x["name"]: x["ipv4"] for x in self.subnet(vpc, name).get("instances") or []}
+
+    def subnet_attach(self, instance, vpc, subnet, ip=None):
+        args = ["compute", "instance", "attach-to-subnet", instance, vpc, subnet, "-z", self.zone]
+        if ip:
+            args += ["--ipv4", ip]          # fixed address (else Exoscale picks one)
+        return self.run(*args, json_out=False)
+
+    def subnet_detach(self, instance, vpc, subnet):
+        return self.run("compute", "instance", "detach-from-subnet", instance, vpc, subnet, "-z", self.zone,
+                        json_out=False)
+
+    def routes(self, vpc, subnet):
+        """The routes a subnet adds ([{"id", "destination", "target", "subnet"}]; target `ip=A`). The
+        VPC's own routes between its subnets (kind Vpc) are left out; without --subnet the CLI
+        lists only those."""
+        out = self.run("networking", "vpc", "route", "list", vpc, "--subnet", subnet, "-z", self.zone) or []
+        return [{**r, "subnet": subnet} for r in out if r.get("kind") == "Subnet"]
+
+    def route_create(self, vpc, subnet, destination, target_ip, description="exo-v2v"):
+        return self.run("networking", "vpc", "route", "create", vpc, "-z", self.zone, "--subnet", subnet,
+                        "--destination", destination, "--target", f"ip={target_ip}",
+                        "--description", description)
+
+    def route_delete(self, vpc, subnet, route_id):
+        return self.run("networking", "vpc", "route", "delete", vpc, route_id, "--subnet", subnet,
+                        "-z", self.zone, "-f", json_out=False)
+
+    def version(self):
+        """(major, minor, patch) of the exo CLI, (0, 0, 0) when unknown."""
+        import re
+        out = self.run("version", json_out=False, check=False)
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", out if isinstance(out, str) else "")
+        return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
     def aag(self, name):
         return self.run("compute", "anti-affinity-group", "show", name)
 
@@ -221,7 +296,8 @@ class Exo:
 
     def exists(self, kind, name):
         try:
-            {"privnet": self.privnet, "aag": self.aag, "sg": self.sg, "instance": self.instance}[kind](name)
+            {"privnet": self.privnet, "aag": self.aag, "sg": self.sg, "instance": self.instance,
+             "vpc": self.vpc}[kind](name)
             return True
         except ExoError:
             return False

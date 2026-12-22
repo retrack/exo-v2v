@@ -68,7 +68,8 @@ def network_map(nics, networks, ips=None):
     """Target NICs of a VM, in the order the instance gets them: the public
     interface (DHCP) first, then one private network per source NIC.
     `networks`: {name: {"source": port group, "type": "public"|"private",
-    "cidr", "keep_addresses", "exoscale_name"}}; `ips`: {network name: address}
+    "cidr", "keep_addresses", "exoscale_name", "exoscale": "vpc"|"private-network", "vpc"}};
+    `ips`: {network name: address}
     overrides. Returns (entries, errors)."""
     ips = ips or {}
     by_pg = {n["source"]: (name, n) for name, n in networks.items()}
@@ -86,8 +87,15 @@ def network_map(nics, networks, ips=None):
                 continue
             public = {"network": "public", "name": name, "source_mac": nic["mac"], "mode": "dhcp"}
             continue
+        kind = n.get("exoscale", "private-network")    # manifests before 0.7: managed private networks
         e = {"network": n["exoscale_name"], "name": name, "source_mac": nic["mac"], "mode": "dhcp",
-             "port_group": nic.get("port_group")}
+             "port_group": nic.get("port_group"), "kind": kind}
+        if kind == "vpc":           # routed /32 subnets: the guest needs routes through each one's router
+            sub = ipaddress.ip_network(n.get("renumber") or n["cidr"], strict=False)
+            e.update(vpc=n["vpc"], cidr=str(sub), router=str(sub.network_address + 1),
+                     routes=[str(ipaddress.ip_network(o.get("renumber") or o["cidr"], strict=False))
+                             for o in networks.values() if o is not n and o.get("type") == "private"
+                             and o.get("exoscale") == "vpc" and o.get("vpc") == n["vpc"]])
         src = ipaddress.ip_network(n["cidr"], strict=False)
         net = ipaddress.ip_network(n.get("renumber") or n["cidr"], strict=False)
         if n.get("keep_addresses", True):
@@ -107,13 +115,20 @@ def network_map(nics, networks, ips=None):
                 a = ipaddress.ip_address(want)
                 if a not in net or a in (net.network_address, net.broadcast_address):
                     errors.append(f"{where}: {want} is not a host address of {name} ({net})")
-                elif a == net.broadcast_address - 1:
+                elif kind == "private-network" and a == net.broadcast_address - 1:
                     errors.append(f"{where}: {want} is the address Exoscale keeps for its DHCP server on "
                                   f"{net}: renumber this VM, or give {name} a larger cidr")
+                elif kind == "vpc" and int(a) - int(net.network_address) <= 3:
+                    errors.append(f"{where}: {want} is reserved on a VPC subnet (the first four addresses: "
+                                  f"the router is .1): renumber this VM (`renumber:` on {name}, or `ip:` for it)")
                 # a guest on DHCP gets the same address from the static lease
                 e.update(ip=want, prefix=net.prefixlen, origin=origin,
                          mode="dhcp" if origin == "dhcp" else "static", nogw=True)
         out.append(e)
+    mine = {e["cidr"] for e in out if e.get("kind") == "vpc"}
+    for e in out:               # a subnet the VM has a NIC on is reached through that NIC
+        if e.get("kind") == "vpc":
+            e["routes"] = [r for r in e["routes"] if r not in mine]
     return [public or {"network": "public", "name": None, "source_mac": None, "mode": "dhcp"}] + out, errors
 
 

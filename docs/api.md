@@ -1,6 +1,6 @@
 # Actions, API and MCP
 
-> **Experimental.** exo-v2v 0.6.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2). Try it on non-critical VMs first; commands and behaviour may change.
+> **Experimental.** exo-v2v 0.7.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2 and de-fra-1). Try it on non-critical VMs first; commands and behaviour may change.
 
 The [web status page](web.md) can also start a few actions, through the same
 HTTP API that scripts can call, and `exo-v2v mcp` lets an AI assistant read the

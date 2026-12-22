@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.7.0 — 2026-12-22
+
+Exoscale deprecated managed private networks (new organizations cannot create
+them): groups and rehearsals move to VPC subnets.
+
+- **VPC subnets by default** for a group's private port groups
+  ([Groups](docs/groups.md#networks)): `vpc:` names the VPC (default
+  `v2v-GROUP`, created by `group create`; an existing one is used as is) and its
+  DHCP options; `networks.NAME.exoscale: private-network` keeps a managed private
+  network, and manifests from before 0.7 keep theirs. The receivers get their
+  fixed subnet addresses; their VPC NICs' MACs (absent from the API, new after a
+  re-attach) come from their DHCP leases.
+- **Routed subnets**: a VPC subnet sends everything through its router, so a
+  guest's static on-link `/24` from VMware cannot reach its neighbours. Linux
+  guests get `v2v-vpc.service` (address as `/32`, routes to the group's subnets
+  through each router, any network stack); Windows guests put their VPC NICs on
+  DHCP, which hands out the same address, with persistent routes.
+- **Security groups filter VPC traffic**: every member gets `v2v-GROUP-vpc`
+  (TCP, UDP and ICMP from the group's subnets) unless `vpc.member_rules: false`.
+- **Rehearsals on a VPC of their own** ([Rehearsal](docs/rehearsal.md)): front
+  subnet `172.31.255.0/24` by default (VPC subnets take RFC 1918 blocks only), a
+  relay created with IP forwarding that holds the guests' resolver addresses
+  (subnet routes to it), a rehearsal security group; the isolation check also
+  refuses a copy on another VPC or a route not to the relay. Needs exo 1.104+.
+- `group plan` checks the VPC quota (15 per organization, default VPCs
+  included), refuses addresses a VPC reserves (`.0` to `.3`, broadcast) and
+  blocks outside RFC 1918, and prints the VPC layout.
+- IAM policy: rules 18 to 23 for VPCs, subnets and routes, mostly in a new `networking` service
+  (Exoscale checks VPC operations there; attaching an instance to a subnet stays in `compute`);
+  tested under the restricted key. The DNS rule is now 24. The 0.6 rules (Elastic IPs, reverse
+  DNS, DNS records) are now tested under the restricted key too.
+- **Static addresses on the public interface** (Linux guests): at the first boot on Exoscale, a
+  static IPv4 configuration left on an interface that must use DHCP (a single migration's only
+  interface, a group member's public one) is switched to DHCP, in the guest's own network stack;
+  DNS settings stay. Before, it kept the VMware address and the instance was unreachable. Later
+  boots leave the configuration alone.
+- CI checks every `exo` command and flag exo-v2v calls (read from the source) against exo 1.102,
+  1.104 and the latest release, so the minimum versions the docs state stay true.
+- Receiver templates: `v2v-userdata-key` also takes the SSH keys from the kernel command line
+  (`v2v.authorized_keys=<base64>`), for a receiver booted from an iPXE script, whose user-data is
+  the script itself; and it logs why a NoCloud drive does not mount instead of retrying silently.
+  Rebuild the templates to get it.
+
 ## 0.6.0 — 2026-10-28
 
 What commercial replication products do around a move, kept to migration: the

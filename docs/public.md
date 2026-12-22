@@ -1,6 +1,6 @@
 # Public IPs and DNS
 
-> **Experimental.** exo-v2v 0.6.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2). Try it on non-critical VMs first; commands and behaviour may change.
+> **Experimental.** exo-v2v 0.7.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2 and de-fra-1). Try it on non-critical VMs first; commands and behaviour may change.
 
 A migrated VM gets a new public address on Exoscale. exo-v2v handles what
 follows from that: an Elastic IP known before the window, the reverse DNS name

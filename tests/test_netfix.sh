@@ -169,4 +169,89 @@ run $T; grep -q '^Address=172.16.5.51/24$' $N/10-lan.network && ok "networkd ren
 grep -q '^Name=ens4$' $N/10-lan.network && grep -q '^Name=ens3$' $N/05-wan.network && ! ls $N | grep -q 90-v2v && ok "networkd: static -> ens4, DHCP -> ens3, nothing added" || bad "networkd names: $(head -n2 $N/*)"
 printf '[Match]\nName=en*\n[Network]\nDHCP=yes\n' > $N/99-glob.network; run $T; grep -q '^Name=en\*$' $N/99-glob.network && ok "networkd glob Name= left alone" || bad "glob: $(cat $N/99-glob.network)"
 
+# ---- 0.7: first boot, a static address written for VMware on a NIC that must be on DHCP ----
+echo "== single: debian ifupdown static ens224 -> ens3 on DHCP (dns kept)"; T=$W/sdeb; mkdir -p $T/root/etc/network/interfaces.d; nic $T ens3
+cat > $T/root/etc/network/interfaces <<'EOF'
+source /etc/network/interfaces.d/*
+auto lo
+iface lo inet loopback
+allow-hotplug ens224
+iface ens224 inet static
+    address 10.20.0.60/24
+    gateway 10.20.0.1
+    dns-nameservers 10.20.0.1
+    up ip route add default via 10.20.0.1 || true
+iface ens224 inet6 auto
+EOF
+run $T; F=$T/root/etc/network/interfaces
+grep -q '^iface ens3 inet dhcp$' $F && ! grep -qE 'address|gateway|route add default' $F && ok "static stanza -> dhcp on ens3, address/gateway/default route gone" || bad "$(cat $F)"
+grep -q 'dns-nameservers 10.20.0.1' $F && grep -q '^iface ens3 inet6 auto$' $F && ok "dns-nameservers and the inet6 stanza kept" || bad "dns/inet6: $(cat $F)"
+grep -q 'dhcp: ens3: ifupdown' $T/root/var/log/v2v-netfix.log && ok "logged" || bad "log: $(cat $T/root/var/log/v2v-netfix.log)"
+cp $F $W/sdeb1; run $T; cmp -s $W/sdeb1 $F && ok "idempotent" || bad "second run changed config"
+printf 'auto ens3\niface ens3 inet static\n    address 192.0.2.10/24\n' > $T/root/etc/network/interfaces.d/owner
+run $T; grep -q 'inet static' $T/root/etc/network/interfaces.d/owner && ok "later boots: the owner's static config left alone" || bad "owner's config changed"
+
+echo "== single: netplan static (indentless list) -> dhcp4"; T=$W/snp; mkdir -p $T/root/etc/netplan; nic $T ens3
+cat > $T/root/etc/netplan/50-cloud-init.yaml <<'EOF'
+network:
+  version: 2
+  ethernets:
+    ens192:
+      match:
+        macaddress: "00:50:56:aa:bb:cc"
+      addresses:
+      - 10.30.0.60/24
+      gateway4: 10.30.0.1
+      routes:
+        - to: 10.0.0.0/8
+          via: 10.30.0.1
+      nameservers:
+        addresses: [10.30.0.1]
+        search: [lan]
+      dhcp4: false
+EOF
+run $T; F=$T/root/etc/netplan/50-cloud-init.yaml
+python3 - $F <<'EOF' && ok "netplan: ens3 dhcp4 true, addresses/gateway/routes gone, nameservers kept" || bad "netplan: $(cat $F)"
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))["network"]["ethernets"]
+assert list(d) == ["ens3"], d
+e = d["ens3"]
+assert e["dhcp4"] is True and not {"addresses", "gateway4", "routes", "match"} & set(e), e
+assert e["nameservers"] == {"addresses": ["10.30.0.1"], "search": ["lan"]}, e
+EOF
+cp $F $W/snp1; run $T; cmp -s $W/snp1 $F && ok "idempotent" || bad "second run changed config"
+
+echo "== single: NM keyfiles (bound by name, and bound by VMware MAC only)"; T=$W/snm; K=$T/root/etc/NetworkManager/system-connections; mkdir -p $K; nic $T eth0
+printf '[connection]\nid=ens192\ntype=ethernet\ninterface-name=ens192\n[ipv4]\nmethod=manual\naddress1=10.20.0.31/24,10.20.0.1\ndns=10.20.0.1;\n[ipv6]\nmethod=auto\ngateway=fe80::1\n' > $K/ens192.nmconnection
+printf '[connection]\nid=wired\ntype=ethernet\n[ethernet]\nmac-address=00:50:56:01:02:03\n[ipv4]\nmethod=manual\naddress1=10.20.0.32/24\ngateway=10.20.0.1\n' > $K/wired.nmconnection
+run $T
+grep -q '^interface-name=eth0$' $K/ens192.nmconnection && grep -q '^method=auto$' $K/ens192.nmconnection && ! grep -q '^address1=' $K/ens192.nmconnection && grep -q '^dns=10.20.0.1;$' $K/ens192.nmconnection && grep -q '^gateway=fe80::1$' $K/ens192.nmconnection && ok "named profile -> eth0, ipv4 auto, dns and ipv6 kept" || bad "$(cat $K/ens192.nmconnection)"
+! grep -qE '^(method=manual|address1|gateway|mac-address)' $K/wired.nmconnection && ok "MAC-only profile -> auto, pin gone" || bad "$(cat $K/wired.nmconnection)"
+
+echo "== single: ifcfg-eth0 static, same name on Exoscale"; T=$W/sifcfg; S=$T/root/etc/sysconfig; mkdir -p $S/network-scripts; nic $T eth0
+printf 'DEVICE=eth0\nHWADDR=00:50:56:01:02:03\nBOOTPROTO=none\nIPADDR=10.20.0.41\nPREFIX=24\nGATEWAY=10.20.0.1\nDNS1=10.20.0.1\nONBOOT=yes\n' > $S/network-scripts/ifcfg-eth0
+printf 'NETWORKING=yes\nGATEWAY=10.20.0.1\n' > $S/network
+run $T; F=$S/network-scripts/ifcfg-eth0
+grep -q '^BOOTPROTO=dhcp$' $F && ! grep -qE '^(IPADDR|PREFIX|GATEWAY|HWADDR)' $F && grep -q '^DNS1=10.20.0.1$' $F && ! grep -q GATEWAY $S/network && ok "ifcfg -> dhcp, DNS1 kept" || bad "$(cat $F $S/network)"
+
+echo "== single: networkd static"; T=$W/snd; N=$T/root/etc/systemd/network; mkdir -p $N; nic $T ens3
+printf '[Match]\nName=ens192\n[Network]\nAddress=10.20.0.51/24\nGateway=10.20.0.1\nDNS=10.20.0.1\n' > $N/10-lan.network
+run $T; grep -q '^Name=ens3$' $N/10-lan.network && grep -q '^DHCP=yes$' $N/10-lan.network && ! grep -qE '^(Address|Gateway)=' $N/10-lan.network && grep -q '^DNS=10.20.0.1$' $N/10-lan.network && ok "networkd -> DHCP, DNS kept" || bad "$(cat $N/10-lan.network)"
+
+echo "== map: a stale static config lands on the public NIC -> DHCP; the private one stays static"; T=$W/mpub; mkdir -p $T/root/etc/network/interfaces.d; nicm $T ens3 $A; nicm $T ens4 $B; map $T 10.20.0.10/24
+cat > $T/root/etc/network/interfaces <<'EOF'
+auto lo
+iface lo inet loopback
+allow-hotplug ens192
+iface ens192 inet static
+    address 192.168.1.5/24
+    gateway 192.168.1.1
+allow-hotplug ens224
+iface ens224 inet static
+    address 10.20.0.10/24
+EOF
+run $T; F=$T/root/etc/network/interfaces
+grep -q '^iface ens3 inet dhcp$' $F && ! grep -q '192.168.1' $F && ok "old public-side static -> dhcp on ens3" || bad "$(cat $F)"
+awk '/^iface ens4 inet static/{s=1} s&&/address 10.20.0.10/{print "y"; exit}' $F | grep -q y && ok "private ens4 keeps 10.20.0.10" || bad "private: $(cat $F)"
+
 [ $fail = 0 ] && echo PASS || { echo FAILED; exit 1; }

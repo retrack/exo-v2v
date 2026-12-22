@@ -8,7 +8,7 @@
 #   whole-disk ext4 (no table): compatible, no action.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/../src/exo_v2v/receiver" && pwd)"
-W="$(mktemp -d)"; trap 'sudo umount "$W"/m 2>/dev/null; for l in $LOOPS; do sudo losetup -d $l; done; rm -rf "$W"' EXIT
+W="$(mktemp -d)"; trap 'sudo umount "$W"/m 2>/dev/null; for l in $LOOPS; do sudo losetup -d $l; done; sudo rm -rf "$W"' EXIT
 LOOPS=""; fail=0
 ok() { echo "  ok: $*"; }; bad() { echo "  FAIL: $*"; fail=1; }
 mkdir -p "$W/m"

@@ -1,8 +1,8 @@
 # Limitations
 
-> **Experimental.** exo-v2v 0.6.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2). Try it on non-critical VMs first; commands and behaviour may change.
+> **Experimental.** exo-v2v 0.7.0 is an early release, validated in one lab (ESXi 7.0 U3 to Exoscale ch-gva-2 and de-fra-1). Try it on non-critical VMs first; commands and behaviour may change.
 
-Known limits of exo-v2v 0.6.0. `exo-v2v plan` reports the ones it can detect
+Known limits of exo-v2v 0.7.0. `exo-v2v plan` reports the ones it can detect
 before anything is created.
 
 ## Source VM
@@ -17,8 +17,8 @@ before anything is created.
 | No independent disks or RDMs | Independent disks are left out of snapshots, so changes cannot be tracked. Raw device mappings are not VMDK files. |
 | Root disk of 10 GB or more | Smaller disks are rounded up to 10 GB |
 | Disk sizes rounded up | Each disk becomes the next whole GB; volumes get at least 1 MiB extra |
-| Network interfaces | A single migration gets one public interface (DHCP). In a [group](groups.md), each port group maps to the public interface or a managed private network, and the guest's configuration follows. |
-| Static IP addresses | In a group, a static address on a private port group is kept on the Exoscale private network. Otherwise the guest keeps its old static configuration: switch it to DHCP before the cutover, or update it on the instance. |
+| Network interfaces | A single migration gets one public interface (DHCP). In a [group](groups.md), each port group maps to the public interface or a VPC subnet (a managed private network on request), and the guest's configuration follows. |
+| Static IP addresses | In a group, a static address on a private port group is kept on the Exoscale VPC subnet (or private network). The interface that becomes the public one (in a single migration, the only one) gets its address from Exoscale's DHCP: a Linux guest's static configuration on it is switched to DHCP at the first boot (DNS servers kept), and a Windows guest's Exoscale adapter is a new device, which starts on DHCP. |
 | Secure Boot and vTPM | Carried over: the instance is created with Secure Boot and a TPM when the source has them (Exoscale sets both at creation). Secrets sealed to the VMware vTPM do not move. Secure Boot is tested; the TPM is not. A guest that only boots because Secure Boot is off at the source cannot gain it later: Exoscale cannot turn it on after creation. |
 | Encrypted disks and encrypted VMs | Not supported (LUKS, BitLocker, vSphere VM encryption) |
 
@@ -66,8 +66,9 @@ exo-v2v adapts data volumes at cutover, with these limits:
 | One appliance per group | It replicates every member, so it must see all their datastores |
 | Selecting members | `group discover --vm` (name or inventory path), `--folder`, `--tag` (vCenter): see [vCenter](vcenter.md) |
 | One zone | Every member of a group goes to the same zone |
-| Private networks | Managed private networks only (no VPC subnets). The top host address of the subnet (`.254` of a /24) belongs to Exoscale's DHCP server: a VM using it must be renumbered. The appliance role only attaches `v2v-*` private networks |
-| Default route | Moves to the public interface: a private network has no router. Routes to other networks through the old gateway are lost |
+| Private networks | VPC subnets by default (0.7), one VPC per group; managed private networks (deprecated by Exoscale) on request. A VPC subnet takes an RFC 1918 block, and reserves `.0` to `.3` and the broadcast address; a private network keeps its top host (`.254` of a /24) for DHCP. A VM on a reserved address must be renumbered. The appliance role only attaches `v2v-*` networks |
+| Default route | Moves to the public interface. On a VPC, the group's subnets go through each subnet's router (`v2v-vpc` in Linux guests, DHCP in Windows guests); routes to other networks through the old gateway are lost, and so are routes to the subnets of an existing VPC that the manifest does not list (add your own) |
+| VPC quota | 15 VPCs per organization, the zones' default VPCs included: name an existing VPC (`vpc:`) when it is full |
 | DNS servers | Static DNS servers in the guests' configurations are kept; change on-premises ones before or during the cutover (`post_cutover` hook) |
 | Elastic IPs | Manual Elastic IPs ([Public IPs and DNS](public.md)); managed (health-checked) Elastic IPs are not handled |
 | DNS | Only A records of Exoscale DNS zones are switched; other providers: the `post_cutover` hook |

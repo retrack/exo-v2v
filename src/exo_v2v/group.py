@@ -39,8 +39,11 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 VM_KEYS = {"vm", "tier", "security_groups", "health", "ip", "name", "instance_type", "system_disk",
            "receiver_template", "receiver_template_visibility", "fold", "no_fold", "public"}
 TOP_KEYS = {"name", "zone", "vms", "networks", "defaults", "anti_affinity", "security_groups", "hooks",
-            "rehearsal", "cutover", "sync", "dns"}
-REHEARSAL_KEYS = {"access", "ssh_keys", "front_cidr", "hosts", "ttl"}
+            "rehearsal", "cutover", "sync", "dns", "vpc"}
+VPC_KEYS = {"name", "dns_servers", "ntp_servers", "domain_search", "member_rules"}
+NET_BACKENDS = ("vpc", "private-network")   # private-network: managed private networks (deprecated)
+RFC1918 = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")   # the only blocks a VPC subnet takes
+REHEARSAL_KEYS = {"access", "ssh_keys", "front_cidr", "hosts", "ttl", "network"}
 DEFAULTS = {"cutover": {"parallel": 8, "max_window": None, "rollback_on_failure": False, "verify": False,
                         "health_timeout": "10m", "boot_timeout": "15m", "max_sync_age": "6h"},
             "sync": {"parallel": 4}}
@@ -97,6 +100,17 @@ def validate(m, where="manifest"):
         bad(f"unknown keys {sorted(set(m) - TOP_KEYS)} (known: {', '.join(sorted(TOP_KEYS))})")
     nets = m.setdefault("networks", {}) or {}
     m["networks"] = nets
+    vpc = m.get("vpc") or {}
+    if isinstance(vpc, str):
+        vpc = {"name": vpc}
+    if not isinstance(vpc, dict) or set(vpc) - VPC_KEYS:
+        bad(f"vpc: a name, or a mapping with {', '.join(sorted(VPC_KEYS))}")
+    vpc.setdefault("name", f"v2v-{m['name']}")
+    vpc.setdefault("member_rules", True)
+    for k in ("dns_servers", "ntp_servers", "domain_search"):
+        v = vpc.get(k) or []
+        vpc[k] = [v] if isinstance(v, str) else list(v)
+    m["vpc"] = vpc
     for name, n in nets.items():
         if not isinstance(n, dict) or n.get("type") not in ("public", "private") or not n.get("source"):
             bad(f"network {name}: needs `source` (vSphere port group) and `type` (public|private)")
@@ -107,6 +121,15 @@ def validate(m, where="manifest"):
                 bad(f"network {name}: `cidr` (e.g. 10.20.0.0/24) is required for a private network")
             n.setdefault("keep_addresses", True)
             n.setdefault("exoscale_name", f"v2v-{m['name']}-{slug(name)}")
+            n.setdefault("exoscale", "vpc")
+            if n["exoscale"] not in NET_BACKENDS:
+                bad(f"network {name}: exoscale: {n['exoscale']!r} (vpc, or private-network: deprecated)")
+            if n["exoscale"] == "vpc":
+                n["vpc"] = vpc["name"]          # one VPC per instance: every subnet of the group in it
+                net = ipaddress.ip_network(n.get("renumber") or n["cidr"], strict=False)
+                if not any(net.subnet_of(ipaddress.ip_network(r)) for r in RFC1918):
+                    bad(f"network {name}: {net} is outside RFC 1918, which VPC subnets require: `renumber:` "
+                        f"it into 10/8, 172.16/12 or 192.168/16, or keep it on `exoscale: private-network`")
             if n.get("renumber"):
                 try:
                     old = ipaddress.ip_network(n["cidr"], strict=False)
@@ -162,6 +185,16 @@ def validate(m, where="manifest"):
             bad(f"anti_affinity {name}: a list of the group's VMs")
     sgs = m.setdefault("security_groups", {}) or {}
     m["security_groups"] = sgs
+    subnets = [str(ipaddress.ip_network(n.get("renumber") or n["cidr"], strict=False))
+               for n in nets.values() if n["type"] == "private" and n.get("exoscale") == "vpc"]
+    if subnets and vpc["member_rules"]:
+        # Security groups filter VPC traffic (private networks were not filtered): the members
+        # reach each other on the group's subnets through one more security group
+        vsg = f"v2v-{m['name']}-vpc"
+        sgs.setdefault(vsg, [f"{p} {c}" for c in subnets for p in ("tcp/1-65535", "udp/1-65535", "icmp")])
+        for v in m["vms"]:
+            if vsg not in v["security_groups"]:
+                v["security_groups"] = [*v["security_groups"], vsg]
     for name, rules in sgs.items():
         for r in rules or []:
             parse_rule(r, bad)
@@ -566,6 +599,22 @@ def cmd_plan(a):
         plans[v["vm"]] = p
         errors += [f"{v['vm']}: {e}" for e in p["errors"]]
     errors += group_checks(m, plans, ex)
+    for vm, p in plans.items():        # a resolver on a VPC-reserved address answers nothing there
+        for n in p["networks"]:
+            if n.get("kind") != "vpc":
+                continue
+            net = ipaddress.ip_network(n["cidr"])
+            for nic in (p.get("inventory") or {}).get("nics") or []:
+                for d in nic.get("dns") or []:
+                    try:
+                        ra = ipaddress.ip_address(d)
+                    except ValueError:
+                        continue
+                    if ra in net and (int(ra) - int(net.network_address) <= 3 or ra == net.broadcast_address):
+                        p["warnings"].append(
+                            f"DNS server {d} is on {n['name']} at an address the VPC keeps (router .1): it will "
+                            f"not answer on Exoscale. Set vpc.dns_servers (DHCP NICs), change the guest's "
+                            f"resolver, or use the post_cutover hook")
     for vm, p in plans.items():
         print(f"\n[tier {p['tier']}] ", end="")
         print_plan(p)
@@ -573,6 +622,16 @@ def cmd_plan(a):
             print(f"  NIC {n['source_mac'] or '(new)':<17} -> {n['network']}"
                   + (f" {n['ip']}/{n['prefix']} ({n['mode']})" if n.get("ip") else " (DHCP)"))
     print_runbook(m, plans)
+    vnets = {k: n for k, n in m["networks"].items() if n["type"] == "private" and n.get("exoscale") == "vpc"}
+    if vnets:
+        v = m["vpc"]
+        print(f"VPC {v['name']} ({'exists, used as is' if ex.exists('vpc', v['name']) else 'created by group create'}): "
+              + ", ".join(f"subnet {n['exoscale_name']} {n.get('renumber') or n['cidr']}" for n in vnets.values())
+              + (f"; guests send through each subnet's router (.1), security group v2v-{m['name']}-vpc lets the "
+                 f"members reach each other" if v.get("member_rules") else "; members' security groups: your own"))
+    for k, n in m["networks"].items():
+        if n["type"] == "private" and n.get("exoscale") == "private-network":
+            print(f"private network {n['exoscale_name']} (managed private network: deprecated by Exoscale)")
     for sg, rules in m["security_groups"].items():
         if ex.exists("sg", sg):
             have = existing_rules(ex, sg)
@@ -639,9 +698,16 @@ def group_checks(m, plans, ex):
         if eip and new_eips and eip["used"] + new_eips > eip["max"]:
             errors.append(f"Elastic IP quota: {eip['used']} used + {new_eips} > {eip['max']}")
         pn = lim.get("Private networks", {})
-        new = sum(1 for n in m["networks"].values() if n["type"] == "private" and not ex.exists("privnet", n["exoscale_name"]))
+        new = sum(1 for n in m["networks"].values() if n["type"] == "private"
+                  and n.get("exoscale", "private-network") == "private-network"
+                  and not ex.exists("privnet", n["exoscale_name"]))
         if pn and pn["used"] + new > pn["max"]:
             errors.append(f"private network quota: {pn['used']} used + {new} > {pn['max']}")
+        vq = lim.get("VPC", {})
+        if vq and any(n.get("exoscale") == "vpc" for n in m["networks"].values()) \
+                and not ex.exists("vpc", m["vpc"]["name"]) and vq["used"] + 1 > vq["max"]:
+            errors.append(f"VPC quota: {vq['used']} used of {vq['max']}: name an existing VPC "
+                          f"(`vpc: NAME` in the manifest) or free one")
     except (ExoError, TypeError, KeyError):
         pass
     return errors
@@ -677,8 +743,29 @@ def cmd_create(a):
     g.lock("create")
     m, ex = g.m, Exo(g.m["zone"], a.account)
     res = g.data.setdefault("resources", {})
+    vpc_nets = [(name, n) for name, n in m["networks"].items()
+                if n["type"] == "private" and n.get("exoscale", "private-network") == "vpc"]
+    if vpc_nets:
+        v = m["vpc"]
+        if ex.exists("vpc", v["name"]):
+            log(f"VPC {v['name']} exists: used as is")
+        else:
+            ex.vpc_create(v["name"], f"exo-v2v group {m['name']}", v["dns_servers"], v["ntp_servers"],
+                          v["domain_search"])
+            res.setdefault("vpcs", []).append(v["name"])
+            g.event(f"VPC {v['name']} created")
+        have = {x.get("name") for x in ex.vpc(v["name"]).get("subnets") or []}
+        for name, n in vpc_nets:
+            sn, cidr = n["exoscale_name"], n.get("renumber") or n["cidr"]
+            if sn in have:
+                log(f"subnet {sn} of {v['name']} exists")
+                continue
+            ex.subnet_create(v["name"], sn, str(ipaddress.ip_network(cidr, strict=False)),
+                             f"exo-v2v group {m['name']} ({name})")
+            res.setdefault("subnets", []).append([v["name"], sn])
+            g.event(f"subnet {sn} created in VPC {v['name']} ({cidr})")
     for name, n in m["networks"].items():
-        if n["type"] != "private":
+        if n["type"] != "private" or n.get("exoscale", "private-network") != "private-network":
             continue
         pn = n["exoscale_name"]
         if ex.exists("privnet", pn):
@@ -1342,16 +1429,20 @@ def cmd_cleanup(a):
         g.save()
     res = g.data.get("resources", {})
     if a.delete_instances:      # abandoning the move: what the group created goes too
-        for kind, fn in (("aags", ex.aag_delete), ("privnets", ex.privnet_delete), ("sgs", ex.sg_delete)):
+        for kind, fn in (("aags", ex.aag_delete), ("privnets", ex.privnet_delete),
+                         ("subnets", lambda x: ex.subnet_delete(*x)), ("vpcs", ex.vpc_delete),
+                         ("sgs", ex.sg_delete)):
             for n in list(res.get(kind, [])):
+                label = "/".join(n) if isinstance(n, list) else n
                 try:
                     fn(n)
                     res[kind].remove(n)
-                    log(f"deleted {n}")
+                    log(f"deleted {label}")
                 except ExoError as e:
-                    log(f"kept {n}: {e}")
+                    log(f"kept {label}: {e}")
     else:
-        kept = [n for k in ("privnets", "aags", "sgs") for n in res.get(k, [])]
+        kept = ["/".join(n) if isinstance(n, list) else n
+                for k in ("privnets", "subnets", "vpcs", "aags", "sgs") for n in res.get(k, [])]
         if kept:
             log(f"kept (the migrated instances use them): {', '.join(kept)}")
     g.data["cleaned"] = time.time()
